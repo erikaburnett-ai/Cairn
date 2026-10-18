@@ -255,6 +255,70 @@ class CrossBorder(unittest.TestCase):
         self.assertTrue(fr._road_runs_through({"A1"}, None, self.AT))
 
 
+class AfterMidnight(unittest.TestCase):
+    """An overnight window belongs to the day it opened. Reading only
+    today's row called a Saturday 20:00 to 02:00 forecourt open at one on
+    Saturday morning, which is Friday night and shut. The existing midnight
+    test only checked 23:30 and never the half after the date changes."""
+
+    @staticmethod
+    def station(**days):
+        h = {d: {"open": "", "close": "", "all_day": False} for d in fr.FF_DAYS}
+        h.update(days)
+        return {"ff_hours": h, "temp_closed": False, "lat": 55.9, "lon": -3.2}
+
+    def setUp(self):
+        self.s = self.station(saturday={"open": "20:00:00", "close": "02:00:00",
+                                        "all_day": False})
+
+    def test_inside_the_window_before_midnight(self):
+        self.assertIs(fr.ff_open_at(self.s, datetime(2026, 10, 17, 21, 0)), True)
+
+    def test_the_tail_after_midnight_belongs_to_saturday(self):
+        self.assertIs(fr.ff_open_at(self.s, datetime(2026, 10, 18, 1, 0)), True)
+
+    def test_the_same_clock_time_a_day_earlier_is_shut(self):
+        """01:00 on Saturday is Friday night, and Friday publishes nothing."""
+        self.assertIsNot(fr.ff_open_at(self.s, datetime(2026, 10, 17, 1, 0)), True)
+
+    def test_after_the_window_closes(self):
+        self.assertIsNot(fr.ff_open_at(self.s, datetime(2026, 10, 18, 3, 0)), True)
+
+    def test_before_it_opens(self):
+        self.assertIs(fr.ff_open_at(self.s, datetime(2026, 10, 17, 19, 0)), False)
+
+
+class OsmLaterRulesWin(unittest.TestCase):
+    """OSM semantics: a later rule overrides an earlier one. Returning on
+    the first match read "Mo-Su 06:00-22:00; Su off" as open on Sunday."""
+
+    def test_a_later_off_overrides_an_earlier_window(self):
+        self.assertIs(fr.parse_hours("Mo-Su 06:00-22:00; Su off",
+                                     datetime(2026, 10, 18, 12, 0)), False)
+
+    def test_the_earlier_window_still_applies_on_other_days(self):
+        self.assertIs(fr.parse_hours("Mo-Su 06:00-22:00; Su off",
+                                     datetime(2026, 10, 17, 12, 0)), True)
+
+
+class BankHolidayBorders(unittest.TestCase):
+    """Cornwall sits west of 5.45W as well. Without a southern floor,
+    Penzance was given Northern Irish bank holidays and the NI
+    breakdown number on the printed page."""
+
+    def test_cornwall_is_not_northern_ireland(self):
+        for place, lat, lon in [("Penzance", 50.12, -5.54),
+                                ("Land's End", 50.07, -5.71),
+                                ("Isles of Scilly", 49.92, -6.32)]:
+            self.assertEqual(fr.uk_division(lat, lon), "england-and-wales", place)
+
+    def test_northern_ireland_still_is(self):
+        for place, lat, lon in [("Belfast", 54.60, -5.93),
+                                ("Londonderry", 54.99, -7.31),
+                                ("Enniskillen", 54.34, -7.63)]:
+            self.assertEqual(fr.uk_division(lat, lon), "northern-ireland", place)
+
+
 class OsmHours(unittest.TestCase):
     """The OSM opening_hours string, used wherever no national register covers."""
 

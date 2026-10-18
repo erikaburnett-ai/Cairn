@@ -2042,7 +2042,9 @@ def uk_division(lat, lon):
     and Coldstream in Scotland. It is wrong for anyone filling up on the very
     tip of the Mull of Kintyre, where no forecourt exists.
     """
-    if lon < -5.45 and lat < 55.35:
+    # Cornwall sits west of 5.45W too. Without a southern floor, Penzance
+    # was given Northern Irish bank holidays and the NI breakdown number.
+    if -8.3 < lon < -5.4 and 53.9 < lat < 55.35:
         return "northern-ireland"
     if lat >= 54.99 + (lon + 3.05) * 0.7941:
         return "scotland"
@@ -2124,10 +2126,52 @@ def ff_row(st, when, holidays=None):
     return st["ff_hours"][FF_DAYS[when.weekday()]]
 
 
+def _in_window(h, when, from_yesterday=False):
+    """Is `when` inside this row's window? Returns True, False or None.
+
+    from_yesterday asks only about the tail of an overnight window, the
+    part after midnight, which belongs to the previous day's row.
+    """
+    if h.get("all_day"):
+        return None if from_yesterday else True
+    if h.get("windows"):
+        now = when.hour * 60 + when.minute
+        for o, cl in h["windows"]:
+            if cl <= o and (now < cl if from_yesterday else now >= o):
+                return True
+            if cl > o and not from_yesterday and o <= now < cl:
+                return True
+        return None if from_yesterday else False
+    if not h.get("open") or not h.get("close"):
+        return None
+    try:
+        o = [int(x) for x in h["open"].split(":")[:2]]
+        cl = [int(x) for x in h["close"].split(":")[:2]]
+    except ValueError:
+        return None
+    now = when.hour * 60 + when.minute
+    start, end = o[0] * 60 + o[1], cl[0] * 60 + cl[1]
+    if end > start:
+        return None if from_yesterday else (start <= now < end)
+    # An overnight window belongs to the day it STARTED. Asked about 01:00
+    # we are in yesterday's window, and today's row says nothing about us.
+    return now < end if from_yesterday else now >= start
+
+
 def ff_open_at(st, when, holidays=None):
-    """True, False or None. Uses the statutory per-day hours."""
+    """True, False or None. Uses the statutory per-day hours.
+
+    A window that crosses midnight belongs to the day it opened. Reading
+    only today's row called a Saturday 20:00 to 02:00 forecourt open at one
+    on Saturday morning, which is Friday night and shut, and unknown at one
+    on Sunday morning, which is the Saturday window and open. Both answers
+    were wrong, and the wrong one sends somebody to a locked pump.
+    """
     if st.get("temp_closed"):
         return False
+    yday = ff_row(st, when - timedelta(days=1), holidays)
+    if _in_window(yday, when, from_yesterday=True):
+        return True
     h = ff_row(st, when, holidays)
     if h["all_day"]:
         return True
@@ -2141,7 +2185,7 @@ def ff_open_at(st, when, holidays=None):
     if h.get("windows"):
         now = when.hour * 60 + when.minute
         for o, c in h["windows"]:
-            if (now >= o or now < c) if c <= o else (o <= now < c):
+            if (now >= o) if c <= o else (o <= now < c):
                 return True
         return False
     if not h["open"] or not h["close"]:
@@ -2153,7 +2197,7 @@ def ff_open_at(st, when, holidays=None):
         return None
     now, start, end = when.hour * 60 + when.minute, o[0] * 60 + o[1], c[0] * 60 + c[1]
     if end <= start:
-        return now >= start or now < end
+        return now >= start
     return start <= now < end
 
 
@@ -2248,16 +2292,19 @@ def parse_hours(spec, when):
         windows = re.findall(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", timepart)
         if not windows:
             return None
+        hit = False
         for h1, m1, h2, m2 in windows:
             start = int(h1) * 60 + int(m1)
             end = int(h2) * 60 + int(m2)
             if end <= start:  # crosses midnight
                 if minutes_now >= start or minutes_now < end:
-                    return True
+                    hit = True
             elif start <= minutes_now < end:
-                return True
-        if verdict is None:
-            verdict = False
+                hit = True
+        # Later rules override earlier ones, which is the OSM rule. Returning
+        # on the first match read "Mo-Su 06:00-22:00; Su off" as open on a
+        # Sunday, because the Su off never got a turn.
+        verdict = hit
 
     return verdict
 
