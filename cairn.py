@@ -27,6 +27,7 @@ Usage:
 #
 
 import argparse, hashlib, json, math, re, subprocess, sys, time, urllib.parse
+import html
 from html import unescape
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -308,6 +309,12 @@ def route(a, b, offline=False):
     local_gh = GH_BASE and ("localhost" in GH_BASE or "127.0.0.1" in GH_BASE)
     local_osrm = "localhost" in OSRM_BASE or "127.0.0.1" in OSRM_BASE
     if GH_BASE and not local_osrm:
+        if offline and not local_gh:
+            raise SystemExit("--offline is set and --gh points off this machine. "
+                             "Point it at localhost, or drop --offline.")
+        if not local_gh:
+            LEAKED.append(f"GraphHopper  <- {a['lat']:.3f},{a['lon']:.3f} "
+                          f"to {b['lat']:.3f},{b['lon']:.3f}")
         out = route_graphhopper(a, b, GH_BASE)
         ck.write_text(json.dumps({**out, "roads": sorted(out["roads"])}))
         return out
@@ -2350,6 +2357,14 @@ FUEL_CREDIT = {
 }
 
 
+def esc(x):
+    """Escape anything that came from a feed or a register before it goes
+    into the page. Incident text, station names and phone numbers are all
+    written by somebody else, and a page that pastes them in raw will run
+    whatever a feed decides to put in a title."""
+    return html.escape(str(x if x is not None else ""), quote=True)
+
+
 def write_plan(path, plan):
     """A single self-contained page for the passenger's phone.
 
@@ -2483,13 +2498,13 @@ def write_plan(path, plan):
             bits.append(f"{s['off_route']:.1f} mi off route")
         if s.get("toilets"):
             bits.append("toilets")
-        tel = (f'<a class="tel" href="tel:{s["phone"].replace(" ", "")}">{s["phone"]}</a>'
+        tel = (f'<a class="tel" href="tel:{esc(s["phone"].replace(" ", ""))}">{esc(s["phone"])}</a>'
                if s.get("phone") else "")
         return (f'<div class="s {cls}"><div class="hd"><b>mile {s["along"]:.0f}</b>'
                 f'<span class="eta">{s["eta"]:%H:%M}</span></div>'
-                f'<div class="nm">{s["name"]}</div>'
-                f'<div class="st">{status}</div>'
-                f'<div class="x">{" &middot; ".join(bits)}</div>{tel}</div>')
+                f'<div class="nm">{esc(s["name"])}</div>'
+                f'<div class="st">{esc(status)}</div>'
+                f'<div class="x">{" &middot; ".join(esc(b) for b in bits)}</div>{tel}</div>')
 
     late = ""
     if pick:
@@ -2500,10 +2515,10 @@ def write_plan(path, plan):
                 shut = s["eta"].replace(hour=hh % 24, minute=mm)
                 slack = (shut - s["eta"]).total_seconds() / 60
                 if slack > 0:
-                    tol.append(f"<li><b>{s['name']}</b> is fine if you're up to "
+                    tol.append(f"<li><b>{esc(s['name'])}</b> is fine if you're up to "
                                f"<b>{int(slack // 60)}h {int(slack % 60)}m</b> late. After that it's shut.</li>")
             else:
-                tol.append(f"<li><b>{s['name']}</b> is 24 hours. Late doesn't matter.</li>")
+                tol.append(f"<li><b>{esc(s['name'])}</b> is 24 hours. Late doesn't matter.</li>")
         late = ("<h2>If you're running late</h2><ul class='late'>" + "".join(tol) + "</ul>") if tol else ""
 
     warn_block = ""
@@ -2542,8 +2557,9 @@ def write_plan(path, plan):
 
     inc = ""
     if hits:
-        rows = "".join(f"<li><b>{i['type']}</b> &middot; {i['title']}<br><small>{i['direction']}"
-                       f"{' &middot; ' + i['desc'][:90] if i['desc'] else ''}</small></li>" for i in hits[:6])
+        rows = "".join(f"<li><b>{esc(i['type'])}</b> &middot; {esc(i['title'])}"
+                       f"<br><small>{esc(i['direction'])}"
+                       f"{' &middot; ' + esc(i['desc'][:90]) if i['desc'] else ''}</small></li>" for i in hits[:6])
         inc = f"<h2>Live when this was made</h2><ul class='inc'>{rows}</ul>"
 
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">

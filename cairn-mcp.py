@@ -185,8 +185,14 @@ def t_plan_journey(a):
     if a.get("units") not in (None, "uk", "us"):
         raise ValueError("units must be 'uk' or 'us'")
     when_from(a, "depart")                       # validated here, parsed by Cairn
+    # The planner takes the tank in whatever unit `units` names, and this
+    # field is advertised as litres. Without the conversion, 60 litres was
+    # read as 60 US gallons and the range came out nearly four times too far.
+    tank = number(a, "tank_litres", 55)
+    if (a.get("units") or "uk") == "us":
+        tank = tank / c.LITRES_PER_GALLON["us"]
     o = c.Opts(str(a["origin"]), str(a["destination"]),
-               tank=number(a, "tank_litres", 55), mpg=number(a, "mpg", 42),
+               tank=tank, mpg=number(a, "mpg", 42),
                fuel=number(a, "fuel_percent", 50),
                reserve=number(a, "reserve_percent", 10),
                depart=a.get("depart"), units=a.get("units") or "uk",

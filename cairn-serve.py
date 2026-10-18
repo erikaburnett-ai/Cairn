@@ -153,6 +153,8 @@ class H(BaseHTTPRequestHandler):
                 self.plan(u.path, q)
             else:
                 self.send(404, "no such endpoint. try / for the list.\n")
+        except SystemExit as e:
+            self.send(400, f"{e}\n")
         except Exception as e:
             traceback.print_exc()
             self.send(500, f"{type(e).__name__}: {e}\n")
@@ -188,7 +190,7 @@ class H(BaseHTTPRequestHandler):
                 pass
         hits.sort(key=lambda c: c["rank"])
 
-        lines = [f"{at:%H:%M} {'(stale)' if at and (datetime.now() - at).seconds > 1800 else ''}".strip()]
+        lines = [f"{at:%H:%M} {'(stale)' if at and (datetime.now() - at).total_seconds() > 1800 else ''}".strip()]
         if err and not hits:
             lines.append(f"! {err[:60]}")
         if not hits:
@@ -214,17 +216,27 @@ class H(BaseHTTPRequestHandler):
                     tank=q.get("tank", 55), mpg=q.get("mpg", 42),
                     fuel=q.get("fuel", 50), reserve=q.get("reserve", 10),
                     depart=q.get("depart"), detour=q.get("detour", 0),
-                    units=q.get("units", "uk"), offline=q.get("offline") == "1",
+                    units=q.get("units", "uk"), offline=str(q.get("offline", "")).lower() in ("1", "true", "yes", "on"),
                     escapes=q.get("escapes", 0))
-        o.gh = q.get("gh") or GH_URL
+        # gh= used to come from the query string, so any caller could point
+        # this box at any address on the network and read part of the reply.
+        # The routing engine is the operator's choice alone.
+        o.gh = GH_URL
         plan = fr.build_plan(o)
         if path == "/plan":
             self.send(200, json.dumps(fr.plan_json(plan), indent=1), "application/json")
         else:
             import tempfile, pathlib
-            f = pathlib.Path(tempfile.gettempdir()) / "cairn_plan.html"
+            # One shared filename meant two concurrent requests could swap
+            # results, and a destination is the thing this tool protects.
+            import secrets
+            f = (pathlib.Path(tempfile.gettempdir())
+                 / f"cairn_plan_{secrets.token_hex(8)}.html")
             fr.write_plan(str(f), plan)
-            self.send(200, f.read_bytes(), "text/html; charset=utf-8")
+            try:
+                self.send(200, f.read_bytes(), "text/html; charset=utf-8")
+            finally:
+                f.unlink(missing_ok=True)
 
     # ---- status
 
@@ -249,9 +261,9 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             closures = sorted(STATE["closures"], key=lambda c: c["rank"])[:25]
         rows = "".join(
-            f"<tr><td class='t{c['rank']}'>{c['type'][:14]}</td>"
-            f"<td><b>{','.join(sorted(c['roads'])) or '?'}</b></td>"
-            f"<td>{c['title'][:52]}</td></tr>" for c in closures) or \
+            f"<tr><td class='t{int(c['rank'])}'>{fr.esc(c['type'][:14])}</td>"
+            f"<td><b>{fr.esc(','.join(sorted(c['roads'])) or '?')}</b></td>"
+            f"<td>{fr.esc(c['title'][:52])}</td></tr>" for c in closures) or \
             "<tr><td colspan=3>nothing reported</td></tr>"
         return f"""<!doctype html><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Cairn</title>
@@ -268,8 +280,8 @@ margin:8px 0;font-size:14px;color:#ffd0d0}}</style>
 {h['closures_known']} closures known &middot; {h['fuel_stations']} forecourts loaded &middot;
 {h['polls']} polls &middot; {h['requests_served']} requests<br>
 closures updated {h['closures_updated'] or 'never'}
-{'<br><b style=color:#ff8080>' + h['closures_error'] + '</b>' if h['closures_error'] else ''}</div>
-{''.join(f"<div class=hw>{n}: returning {v['last']}, normally about {v['best']}</div>" for n, v in (h.get('provider_health') or {}).items() if v.get('best', 0) >= 3 and (v.get('last') or 0) == 0)}
+{'<br><b style=color:#ff8080>' + fr.esc(h['closures_error']) + '</b>' if h['closures_error'] else ''}</div>
+{''.join(f"<div class=hw>{fr.esc(n)}: returning {int(v['last'])}, normally about {int(v['best'])}</div>" for n, v in (h.get('provider_health') or {}).items() if v.get('best', 0) >= 3 and (v.get('last') or 0) == 0)}
 <table>{rows}</table>
 <div class=e>
 <code>/live?roads=A9,A82&amp;near=56.8,-3.9</code> plain text for the car<br>

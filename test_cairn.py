@@ -605,6 +605,27 @@ class McpServer(unittest.TestCase):
         self.assertEqual(out[2]["id"], 3, "the server died on bad input")
 
 
+class FeedTextIsEscaped(unittest.TestCase):
+    """Incident titles, station names and phone numbers are written by
+    somebody else. A page that pastes them in raw runs whatever a feed
+    decides to put in a title."""
+
+    def test_markup_in_feed_text_cannot_escape_the_page(self):
+        self.assertEqual(fr.esc("<script>alert(1)</script>"),
+                         "&lt;script&gt;alert(1)&lt;/script&gt;")
+        self.assertIn("&quot;", fr.esc('a "quoted" value'))
+        self.assertEqual(fr.esc(None), "")
+
+    def test_the_handout_escapes_what_it_inserts(self):
+        import inspect
+        src = inspect.getsource(fr.write_plan)
+        for field in ('s["name"]', "i['title']", "i['desc']"):
+            idx = src.find(field)
+            self.assertGreater(idx, 0, f"{field} is no longer in the handout")
+            self.assertIn("esc(", src[max(0, idx - 40):idx + 10],
+                          f"{field} reaches the page unescaped")
+
+
 class CacheKeys(unittest.TestCase):
     """Python randomises str.__hash__ per process. A cache key built from it
     changes every run, so the cache silently never hits and every invocation
