@@ -273,6 +273,20 @@ works without Docker and without an admin password:
 --------------------------------------------------------------------
 ```
 
+
+### Your contact for the User-Agent
+
+Nominatim and other public services ask automated clients to say who is behind
+them. Cairn reads that from your machine and never from the repository. Either:
+
+- set the `CAIRN_CONTACT` environment variable, for example
+  `export CAIRN_CONTACT="you@example.com"`, or
+- put it alone on the first line of a file called `.cairn-contact`, next to
+  `cairn.py`. Git ignores that file.
+
+Cairn sends `cairn/0.1 (+<repository link>; <your contact>)`. With nothing set
+it sends the version and the repository link only, and prints a warning.
+
 ## As an MCP server
 
 So an agent can ask Cairn a question directly, without being handed a shell.
@@ -542,7 +556,7 @@ python3 test_cairn.py          # logic only, no network, instant
 python3 test_cairn.py --live   # also hits every live feed
 ```
 
-182 tests, 14 of them live. The live ones break when a source changes its format, which is what
+187 tests, 14 of them live. The live ones break when a source changes its format, which is what
 they are for. Several exist because of a bug that shipped: five feeds reported
 a coned-off lane as a shut road, two early returns swallowed the `--out` file
 without saying so, the phone page crashed on any plan with a stop on it, and

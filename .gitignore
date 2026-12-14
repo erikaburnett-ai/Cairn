@@ -21,3 +21,6 @@ venv/
 .idea/
 .vscode/
 *.swp
+
+# Your contact for the User-Agent. Stays on your machine.
+.cairn-contact

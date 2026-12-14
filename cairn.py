@@ -26,14 +26,43 @@ Usage:
 #  License for more details: https://www.gnu.org/licenses/
 #
 
-import argparse, hashlib, html, json, math, re, subprocess, sys, time, urllib.parse
+import argparse, hashlib, html, json, math, os, re, subprocess, sys, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from html import unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-UA = "cairn/0.1 (https://github.com/ ; prototype)"
+REPO_URL = "https://github.com/erikaburnett-ai/Cairn"
+# Nominatim and several other public services ask automated clients to say
+# who is behind them. The contact lives on the machine running Cairn and never
+# in the repository: the CAIRN_CONTACT environment variable, or the first line
+# of a file called .cairn-contact next to this script (listed in .gitignore).
+CONTACT_FILE = Path(__file__).parent / ".cairn-contact"
+_UA = None
+
+
+def user_agent():
+    """The User-Agent sent to every service. Built on first use."""
+    global _UA
+    if _UA is None:
+        contact = os.environ.get("CAIRN_CONTACT", "")
+        if not contact.strip():
+            try:
+                contact = CONTACT_FILE.read_text().splitlines()[0]
+            except (OSError, IndexError):
+                contact = ""
+        # one line, no brackets: it goes into an HTTP header
+        contact = re.sub(r"[()\x00-\x1f]", " ", contact).strip()
+        if contact:
+            _UA = f"cairn/0.1 (+{REPO_URL}; {contact})"
+        else:
+            _UA = f"cairn/0.1 (+{REPO_URL})"
+            print("  WARNING: no contact set for the User-Agent. Public services such "
+                  "as Nominatim ask for one and may block clients without it. Set the "
+                  "CAIRN_CONTACT environment variable, or put it on the first line of "
+                  ".cairn-contact next to cairn.py (see the README).", file=sys.stderr)
+    return _UA
 # some public endpoints reject anything that doesn't look like a browser
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -61,7 +90,7 @@ def get(url, tries=4, pause=3):
     for n in range(tries):
         try:
             out = subprocess.run(
-                ["curl", "-sL", "--max-time", "70", "-A", UA, url],
+                ["curl", "-sL", "--max-time", "70", "-A", user_agent(), url],
                 capture_output=True, text=True, timeout=80)
             body = out.stdout
             if body.lstrip().startswith(("{", "[")):
@@ -113,7 +142,7 @@ def download(url, dest, max_time=120, min_bytes=1, compressed=False):
     --fail matters here: without it a 404 or a rate-limit page is saved as
     if it were the data, and the next stage chokes on HTML.
     """
-    cmd = ["curl", "-sL", "--fail", "--max-time", str(max_time), "-A", UA, "-o", str(dest)]
+    cmd = ["curl", "-sL", "--fail", "--max-time", str(max_time), "-A", user_agent(), "-o", str(dest)]
     if compressed:
         cmd.append("--compressed")
     try:
@@ -779,7 +808,7 @@ def run_provider(pr, route_roads=None):
 # --- provider: Traffic Scotland (scraped; their DATEX II feed needs approval)
 
 def p_traffic_scotland():
-    page = get_text("https://www.traffic.gov.scot/traffic-information/incidents", ua=UA)
+    page = get_text("https://www.traffic.gov.scot/traffic-information/incidents", ua=user_agent())
     if 'class="item"' not in page:
         raise RuntimeError("Traffic Scotland page returned nothing usable")
     items = []
@@ -936,7 +965,7 @@ def p_national_highways():
     base = "https://nationalhighways.co.uk/trafficsearchapi/events"
     out, page = [], 1
     while page <= 5:
-        raw = get_text(f"{base}?limit=100&page={page}", ua=UA)
+        raw = get_text(f"{base}?limit=100&page={page}", ua=user_agent())
         try:
             d = json.loads(raw)
         except Exception:
@@ -965,7 +994,7 @@ def p_national_highways():
 # --- provider: Traffic Wales. Server-rendered, colon-delimited titles.
 
 def p_traffic_wales():
-    page = get_text("https://traffic.wales/", ua=UA)
+    page = get_text("https://traffic.wales/", ua=user_agent())
     if "traffic-alert__title" not in page:
         raise RuntimeError("Traffic Wales page returned nothing usable")
     out, seen = [], set()
@@ -994,7 +1023,7 @@ def p_traffic_wales():
 # --- provider: TrafficwatchNI. Server-rendered table, 240-odd entries.
 
 def p_trafficwatch_ni():
-    page = get_text("https://www.trafficwatchni.com/twni/roadworks", ua=UA)
+    page = get_text("https://www.trafficwatchni.com/twni/roadworks", ua=user_agent())
     rows = re.findall(r'<tr id="roadwork-.*?</tr>', page, re.S)
     if not rows:
         raise RuntimeError("TrafficwatchNI returned no rows")
@@ -3100,7 +3129,7 @@ def reroute_avoiding(a, b, points, gh_url, profile="car", radius_miles=0.45):
         },
     }
     out = subprocess.run(
-        ["curl", "-sL", "--max-time", "60", "-A", UA, "-X", "POST",
+        ["curl", "-sL", "--max-time", "60", "-A", user_agent(), "-X", "POST",
          "-H", "Content-Type: application/json", "-d", json.dumps(body),
          f"{gh_url.rstrip('/')}/route"],
         capture_output=True, text=True, timeout=90).stdout

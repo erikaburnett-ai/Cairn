@@ -1292,6 +1292,57 @@ class ClosedHolidayRow(unittest.TestCase):
         self.assertIs(fr.ff_open_at(st, xmas, {"england-and-wales": {"2026-12-25": "Christmas Day"}}), False)
 
 
+class UserAgentContact(unittest.TestCase):
+    """The contact comes from this machine and never from the repository."""
+
+    def ua(self, env=None, file_text=None):
+        import os, tempfile, io, contextlib
+        real = (fr._UA, fr.CONTACT_FILE, os.environ.pop("CAIRN_CONTACT", None))
+        err = io.StringIO()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                fr.CONTACT_FILE = Path(d) / ".cairn-contact"
+                if file_text is not None:
+                    fr.CONTACT_FILE.write_text(file_text)
+                if env is not None:
+                    os.environ["CAIRN_CONTACT"] = env
+                fr._UA = None
+                with contextlib.redirect_stderr(err):
+                    got = fr.user_agent()
+        finally:
+            fr._UA, fr.CONTACT_FILE = real[0], real[1]
+            os.environ.pop("CAIRN_CONTACT", None)
+            if real[2] is not None:
+                os.environ["CAIRN_CONTACT"] = real[2]
+        return got, err.getvalue()
+
+    def test_the_environment_variable_is_used(self):
+        got, err = self.ua(env="me@example.test")
+        self.assertIn("me@example.test", got)
+        self.assertIn(fr.REPO_URL, got)
+        self.assertEqual(err, "")
+
+    def test_the_local_file_is_used(self):
+        got, err = self.ua(file_text="file@example.test\nsecond line\n")
+        self.assertIn("file@example.test", got)
+        self.assertNotIn("second line", got)
+
+    def test_nothing_set_gives_a_generic_agent_and_a_warning(self):
+        got, err = self.ua()
+        self.assertEqual(got, f"cairn/0.1 (+{fr.REPO_URL})")
+        self.assertIn("WARNING", err)
+        self.assertIn("CAIRN_CONTACT", err)
+
+    def test_header_unsafe_characters_are_removed(self):
+        got, _ = self.ua(env="a@b.test)\r\nX-Evil: 1")
+        self.assertNotIn("\n", got)
+        self.assertEqual(got.count("("), 1)
+
+    def test_the_contact_file_is_never_committed(self):
+        ignore = (Path(fr.__file__).parent / ".gitignore").read_text().splitlines()
+        self.assertIn(".cairn-contact", ignore)
+
+
 class LocateClosureIsStable(unittest.TestCase):
     def test_it_uses_one_road_throughout(self):
         """The first road was picked with sorted() and the second with
