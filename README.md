@@ -562,6 +562,9 @@ a coned-off lane as a shut road, two early returns swallowed the `--out` file
 without saying so, the phone page crashed on any plan with a stop on it, and
 cached incidents kept a severity judgement that had since been corrected.
 
+GitHub runs the offline tests on every push, on Python 3.9 and 3.12, and the
+live ones every Monday morning.
+
 ## Provider health
 
 A scraped page that gets redesigned does not raise an exception. It parses to

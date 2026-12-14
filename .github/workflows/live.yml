@@ -1,0 +1,20 @@
+name: live feeds
+
+# The live tests break when a source changes its format, which is what they are
+# for. Weekly, and on demand from the Actions tab. A red run means one provider
+# needs a look. The code may be fine.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Live tests
+        run: python3 test_cairn.py --live
