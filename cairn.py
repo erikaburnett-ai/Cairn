@@ -26,11 +26,12 @@ Usage:
 #  License for more details: https://www.gnu.org/licenses/
 #
 
-import argparse, hashlib, json, math, re, subprocess, sys, time, urllib.parse
-import html
-from html import unescape
+import argparse, hashlib, html, json, math, re, subprocess, sys, time, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from html import unescape
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 UA = "cairn/0.1 (https://github.com/ ; prototype)"
 # some public endpoints reject anything that doesn't look like a browser
@@ -75,7 +76,7 @@ def get(url, tries=4, pause=3):
     raise RuntimeError(f"gave up after {tries} tries: {last}")
 
 
-def get_text(url, headers=None, ua=None, allow_empty=False):
+def get_text(url, headers=None, ua=None, allow_empty=False, compressed=False):
     """Same idea as get(), for feeds that answer in XML or HTML.
 
     This used to return "" when the fetch failed. Every scraped provider
@@ -90,6 +91,8 @@ def get_text(url, headers=None, ua=None, allow_empty=False):
     genuinely empty body is a valid answer.
     """
     cmd = ["curl", "-sL", "--fail", "--max-time", "45", "-A", ua or BROWSER_UA]
+    if compressed:
+        cmd.append("--compressed")
     for k, v in (headers or {}).items():
         cmd += ["-H", f"{k}: {v}"]
     host = urllib.parse.urlparse(url).netloc or url[:40]
@@ -102,6 +105,25 @@ def get_text(url, headers=None, ua=None, allow_empty=False):
     if not r.stdout.strip() and not allow_empty:
         raise RuntimeError(f"{host} answered with an empty body")
     return r.stdout
+
+
+def download(url, dest, max_time=120, min_bytes=1, compressed=False):
+    """Fetch a big file to disk. Raises unless a real file arrived.
+
+    --fail matters here: without it a 404 or a rate-limit page is saved as
+    if it were the data, and the next stage chokes on HTML.
+    """
+    cmd = ["curl", "-sL", "--fail", "--max-time", str(max_time), "-A", UA, "-o", str(dest)]
+    if compressed:
+        cmd.append("--compressed")
+    try:
+        r = subprocess.run(cmd + [url], capture_output=True, timeout=max_time + 60)
+    except Exception as e:
+        raise RuntimeError(f"{urllib.parse.urlparse(url).netloc} did not answer: {str(e)[:60]}")
+    dest = Path(dest)
+    if r.returncode or not dest.exists() or dest.stat().st_size < min_bytes:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"download from {urllib.parse.urlparse(url).netloc} failed")
 
 
 # overpass.osm.ch was in this list and should never have been. It is a Swiss
@@ -188,6 +210,8 @@ IRELAND = (51.3, 55.45, -10.7, -5.35)
 def _inside(box, lat, lon):
     la0, la1, lo0, lo1 = box
     return la0 <= lat <= la1 and lo0 <= lon <= lo1
+
+
 LEAKED = []                                     # calls that revealed a destination
 
 
@@ -372,6 +396,87 @@ def cumulative_miles(coords):
     return out
 
 
+MILES_PER_DEGREE = math.radians(1) * 3958.8
+
+
+def thin(coords, target):
+    """About `target` points of a polyline, always ending on the last one.
+
+    A plain coords[::step] drops the tail, up to step-1 points, and on a long
+    route that is the last few miles before the destination: the stretch a
+    query "around" the route never looked at.
+    """
+    step = max(1, len(coords) // target)
+    out = coords[::step]
+    if out[-1] != coords[-1]:
+        out.append(coords[-1])
+    return out
+
+
+class Corridor:
+    """Distance from a point to a route, measured to the line between the
+    sample points and not to the points themselves.
+
+    Measuring to samples 1.7 miles apart against a 0.4 mile limit missed any
+    incident sitting on the road between two of them, which on a long route
+    was roughly half of what lay on it. Segments go into a coarse grid so a
+    feed of eight thousand records costs a lookup each, not a scan each.
+    """
+    CELL = 0.1      # degrees, about seven miles
+
+    def __init__(self, coords, reach_miles, samples=600):
+        self.pts = thin(coords, samples)
+        self.reach = reach_miles
+        self.coslat = max(0.2, math.cos(math.radians(max(abs(p[0]) for p in self.pts))))
+        dlat = reach_miles / MILES_PER_DEGREE
+        dlon = dlat / self.coslat
+        self.grid = {}
+        # A one-point route is a degenerate segment, so a point query works.
+        self.segs = list(zip(self.pts, self.pts[1:])) or [(self.pts[0], self.pts[0])]
+        for k, ((a0, o0), (a1, o1)) in enumerate(self.segs):
+            for ci in range(int((min(a0, a1) - dlat) // self.CELL), int((max(a0, a1) + dlat) // self.CELL) + 1):
+                for cj in range(int((min(o0, o1) - dlon) // self.CELL), int((max(o0, o1) + dlon) // self.CELL) + 1):
+                    self.grid.setdefault((ci, cj), []).append(k)
+
+    def miles_to(self, lat, lon):
+        """Miles to the route, or None when it is farther than `reach`."""
+        try:
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                return None
+        except TypeError:
+            return None
+        segs = self.grid.get((int(lat // self.CELL), int(lon // self.CELL)))
+        if not segs:
+            return None
+        cos = math.cos(math.radians(lat))
+        best = None
+        for k in segs:
+            a, b = self.segs[k]
+            ax, ay = (a[1] - lon) * cos, a[0] - lat
+            bx, by = (b[1] - lon) * cos, b[0] - lat
+            dx, dy = bx - ax, by - ay
+            L = dx * dx + dy * dy
+            t = 0.0 if L == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / L))
+            d = math.hypot(ax + t * dx, ay + t * dy) * MILES_PER_DEGREE
+            if best is None or d < best:
+                best = d
+        return best if best is not None and best <= self.reach else None
+
+
+def nearest_index(lat, lon, coords):
+    """Index of the route point closest to a position. A flat-earth scan,
+    exact enough to choose between neighbours, then one haversine call is
+    all the caller needs."""
+    cos = math.cos(math.radians(lat))
+    best_i, best = 0, 1e18
+    for i, (a, o) in enumerate(coords):
+        dy, dx = a - lat, (o - lon) * cos
+        d = dy * dy + dx * dx
+        if d < best:
+            best_i, best = i, d
+    return best_i
+
+
 # ----------------------------------------------------------------- fuel stops
 
 FUEL_CACHE_DAYS = 7
@@ -379,12 +484,12 @@ FUEL_CACHE_DAYS = 7
 
 def fuel_near_route(coords, radius_m=3000):
     """Overpass 'around' query along a thinned version of the route polyline."""
-    step = max(1, len(coords) // 90)
-    thin = coords[::step]
-    poly = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in thin)
+    poly = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in thin(coords, 90))
     # hashlib, because Python randomises str.__hash__ per process and a cache
-    # key that changes every run is not a cache
-    cache_key = CACHE / f"fuel_{hashlib.sha1(poly.encode()).hexdigest()[:16]}.json"
+    # key that changes every run is not a cache. The radius is part of the
+    # key: the --verify pass asks for 2 km and used to be handed the 3 km file.
+    digest = hashlib.sha1(f"{radius_m}|{poly}".encode()).hexdigest()[:16]
+    cache_key = CACHE / f"fuel_{digest}.json"
     if cache_key.exists() and (time.time() - cache_key.stat().st_mtime) < FUEL_CACHE_DAYS * 86400:
         print("  (fuel data from local cache)", file=sys.stderr)
         return json.loads(cache_key.read_text())
@@ -419,11 +524,6 @@ def fuel_near_route(coords, radius_m=3000):
 
 # ----------------------------------------------------------------- locating a closure
 
-def route_points_on(road, steps_index):
-    """Every coordinate on our route that belongs to a given road number."""
-    return steps_index.get(road.upper(), [])
-
-
 def build_steps_index(r):
     """road number -> the coordinates of our route that run along it."""
     return {k: [tuple(p) for p in v] for k, v in (r.get("road_points") or {}).items()}
@@ -437,13 +537,12 @@ def junction_index(route_coords, road_points):
     J37 and J38". OSM tags motorway junctions with their number, so one
     query along the route turns those into places on the map.
     """
-    seed = str(route_coords[::40]).encode()
+    seed = str(route_coords[::40] + route_coords[-1:]).encode()
     key = CACHE / f"junc_{hashlib.sha1(seed).hexdigest()[:16]}.json"
     if key.exists():
         return {tuple(k.split("|")): tuple(v) for k, v in json.loads(key.read_text()).items()}
 
-    step = max(1, len(route_coords) // 70)
-    poly = ",".join(f"{a:.4f},{b:.4f}" for a, b in route_coords[::step])
+    poly = ",".join(f"{a:.4f},{b:.4f}" for a, b in thin(route_coords, 70))
     q = (f'[out:json][timeout:60];node["highway"="motorway_junction"]'
          f'["ref"](around:2500,{poly});out body;')
     try:
@@ -502,11 +601,14 @@ def locate_closure(inc, steps_index, route_coords, junctions=None):
     others = {x.upper() for x in re.findall(r"\b([AMB]\d{1,4}\(?M?\)?)\b", text.upper())}
     others -= inc.get("roads", set())
     anchors = []
-    for o in others:
+    for o in sorted(others):
         if o in steps_index:
-            here = set(map(tuple, steps_index[o]))
-            for pt in steps_index[next(iter(mine))]:
-                if any(haversine_miles(pt, h) < 0.6 for h in list(here)[::9]):
+            there = list(dict.fromkeys(steps_index[o]))
+            for pt in steps_index[road]:
+                # the cheap box test first: every point of one road against
+                # every point of another is a lot of haversine calls
+                if any(abs(pt[0] - h[0]) < 0.01 and abs(pt[1] - h[1]) < 0.03
+                       and haversine_miles(pt, h) < 0.6 for h in there):
                     anchors.append(pt)
                     break
     if anchors:
@@ -524,11 +626,9 @@ def locate_closure(inc, steps_index, route_coords, junctions=None):
         return None
     try:
         hit = resolve(place + ", UK")
-    except SystemExit:
+    except (SystemExit, Exception):
         return None
-    except Exception:
-        return None
-    pts = steps_index[next(iter(mine))]
+    pts = steps_index[road]
     best = min(pts, key=lambda c: haversine_miles((hit["lat"], hit["lon"]), c))
     if haversine_miles((hit["lat"], hit["lon"]), best) > 12:
         return None
@@ -644,17 +744,46 @@ def provider_health():
 
 
 
+class Found(list):
+    """What a provider found, plus what went wrong while looking.
+
+    A provider that makes many requests used to swallow the failed ones and
+    return what was left, so one dead lookup among thirty read as "nothing
+    reported on that road". A provider now raises when nothing at all came
+    back, and attaches a warning here when only some of it did.
+    """
+    def __init__(self, items=(), warnings=()):
+        super().__init__(items)
+        self.warnings = list(warnings)
+
+
+def run_provider(pr, route_roads=None):
+    """Run one registry entry. Returns (items or None, problems).
+
+    The three callers (a route plan, the server's poller, the MCP closure
+    tool) each used to carry their own copy of this, and only some of the
+    copies told the health record about a failure.
+    """
+    try:
+        found = pr["fn"](route_roads) if pr.get("per_road") else pr["fn"]()
+    except Exception as e:
+        _health_record(pr["name"], 0)
+        return None, [f"{pr['name']} FAILED: {str(e)[:60]}"]
+    problems = list(getattr(found, "warnings", []))
+    warn = _health_record(pr["name"], len(found))
+    if warn:
+        problems.append(warn)
+    return found, problems
+
+
 # --- provider: Traffic Scotland (scraped; their DATEX II feed needs approval)
 
 def p_traffic_scotland():
-    out = subprocess.run(["curl", "-sL", "--max-time", "40", "-A", UA,
-                          "https://www.traffic.gov.scot/traffic-information/incidents"],
-                         capture_output=True, text=True, timeout=60)
-    html = out.stdout
-    if 'class="item"' not in html:
+    page = get_text("https://www.traffic.gov.scot/traffic-information/incidents", ua=UA)
+    if 'class="item"' not in page:
         raise RuntimeError("Traffic Scotland page returned nothing usable")
     items = []
-    for block in re.split(r'<div class="item">', html)[1:]:
+    for block in re.split(r'<div class="item">', page)[1:]:
         h = re.search(r'<h2 class="qsf">(.*?)</h2>', block, re.S)
         if not h:
             continue
@@ -748,12 +877,7 @@ def p_datex2(name, url, headers=None, gzip_required=False):
     coordinates, some give road numbers, some give AlertC codes and nothing
     else. This pulls whatever is there and reports what it couldn't find.
     """
-    cmd = ["curl", "-sL", "--max-time", "45", "-A", BROWSER_UA]
-    if gzip_required:
-        cmd.append("--compressed")
-    for k, v in (headers or {}).items():
-        cmd += ["-H", f"{k}: {v}"]
-    xml = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=70).stdout
+    xml = get_text(url, headers=headers, compressed=gzip_required)
     if "<" not in xml:
         raise RuntimeError(f"{name}: no XML returned ({xml[:60].strip()})")
     return datex2_parse(name, xml)
@@ -812,9 +936,7 @@ def p_national_highways():
     base = "https://nationalhighways.co.uk/trafficsearchapi/events"
     out, page = [], 1
     while page <= 5:
-        raw = subprocess.run(["curl", "-sL", "--max-time", "35", "-A", UA,
-                              f"{base}?limit=100&page={page}"],
-                             capture_output=True, text=True, timeout=60).stdout
+        raw = get_text(f"{base}?limit=100&page={page}", ua=UA)
         try:
             d = json.loads(raw)
         except Exception:
@@ -843,12 +965,11 @@ def p_national_highways():
 # --- provider: Traffic Wales. Server-rendered, colon-delimited titles.
 
 def p_traffic_wales():
-    html = subprocess.run(["curl", "-sL", "--max-time", "35", "-A", UA, "https://traffic.wales/"],
-                          capture_output=True, text=True, timeout=60).stdout
-    if "traffic-alert__title" not in html:
+    page = get_text("https://traffic.wales/", ua=UA)
+    if "traffic-alert__title" not in page:
         raise RuntimeError("Traffic Wales page returned nothing usable")
     out, seen = [], set()
-    for block in re.split(r'<div class="traffic-alert ', html)[1:]:
+    for block in re.split(r'<div class="traffic-alert ', page)[1:]:
         m = re.search(r'traffic-alert__title[^>]*>(.*?)</a>', block, re.S)
         if not m:
             continue
@@ -873,16 +994,13 @@ def p_traffic_wales():
 # --- provider: TrafficwatchNI. Server-rendered table, 240-odd entries.
 
 def p_trafficwatch_ni():
-    html = subprocess.run(["curl", "-sL", "--max-time", "45", "-A", UA,
-                           "https://www.trafficwatchni.com/twni/roadworks"],
-                          capture_output=True, text=True, timeout=70).stdout
-    rows = re.findall(r'<tr id="roadwork-.*?</tr>', html, re.S)
+    page = get_text("https://www.trafficwatchni.com/twni/roadworks", ua=UA)
+    rows = re.findall(r'<tr id="roadwork-.*?</tr>', page, re.S)
     if not rows:
         raise RuntimeError("TrafficwatchNI returned no rows")
     out = []
     for r in rows:
-        sev = (re.search(r'roadwork-row-toggle (\w+)', r) or [None, "low"])[1] if re.search(
-            r'roadwork-row-toggle (\w+)', r) else "low"
+        sev = (re.search(r'roadwork-row-toggle (\w+)', r) or [None, "low"])[1]
         txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " | ", r))
         cells = [c.strip() for c in txt.split("|") if c.strip()]
         if not cells:
@@ -897,8 +1015,7 @@ def p_trafficwatch_ni():
         loc = next((cells[i + 1] for i, c in enumerate(cells) if c == "Location" and i + 1 < len(cells)), "")
         desc = next((cells[i + 1] for i, c in enumerate(cells) if c == "Description" and i + 1 < len(cells)), "")
         out.append(_norm("TrafficwatchNI", head[:70], kind, "",
-                         f"{loc}. {desc}".strip(". ")[:170], "",
-                         None if "severity" in sev else None))
+                         f"{loc}. {desc}".strip(". ")[:170]))
         if kind == "road closure" and sev == "low":
             out[-1]["rank"] = 1   # a low-severity full closure is still serious
     return out
@@ -912,7 +1029,7 @@ def p_datex2_bulk(name, url, max_age_hours=6, gzipped=True):
     filtered to whatever is live now, and the extract cached as JSON so later
     runs cost nothing.
     """
-    import gzip, io
+    import gzip
     import xml.etree.ElementTree as ET
     from datetime import timezone
 
@@ -928,19 +1045,19 @@ def p_datex2_bulk(name, url, max_age_hours=6, gzipped=True):
 
     blob = CACHE / f"bulk_{slug}.raw"
     if not (blob.exists() and (time.time() - blob.stat().st_mtime) < max_age_hours * 3600):
-        r = subprocess.run(["curl", "-sL", "--max-time", "300", "-A", UA, "-o", str(blob), url],
-                           capture_output=True, timeout=360)
-        if r.returncode or not blob.exists() or blob.stat().st_size < 1000:
-            raise RuntimeError(f"{name}: download failed")
+        download(url, blob, max_time=300, min_bytes=1000)
 
-    raw = blob.read_bytes()
-    if gzipped or raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+    # Streamed from disk. This used to read the whole file and then the whole
+    # decompressed 213 MB into memory, in a function whose docstring says it
+    # avoids holding the feed in memory.
+    with open(blob, "rb") as fh:
+        gz = gzipped or fh.read(2) == b"\x1f\x8b"
+    stream = gzip.open(blob, "rb") if gz else open(blob, "rb")
 
     strip = lambda tag: tag.rsplit("}", 1)[-1]
     now = datetime.now(timezone.utc)
     out = []
-    for _, el in ET.iterparse(io.BytesIO(raw), events=("end",)):
+    for _, el in ET.iterparse(stream, events=("end",)):
         if strip(el.tag) != "situationRecord":
             continue
         g = lambda nm: next((e.text.strip() for e in el.iter()
@@ -951,18 +1068,20 @@ def p_datex2_bulk(name, url, max_age_hours=6, gzipped=True):
                 el.clear(); continue
             if start and datetime.fromisoformat(start.replace("Z", "+00:00")) > now:
                 el.clear(); continue      # planned for later, not live
+        except (ValueError, TypeError):
+            pass         # an unreadable or zone-less time: keep the record
+        try:
+            lat, lon = float(g("latitude")), float(g("longitude"))
         except ValueError:
-            pass
-        lat, lon = g("latitude"), g("longitude")
-        if not lat:
-            el.clear(); continue
+            el.clear(); continue          # no position, or not a number
         kind = (g("causeType") or g("roadOrCarriagewayOrLaneManagementType")
                 or g("obstructionType") or "incident")
         desc = g("generalPublicComment") or g("value") or ""
         out.append(_norm(name, (g("roadName") or desc or kind)[:60], kind,
                          g("directionBound"), desc, g("overallStartTime")[:16],
-                         None, float(lat), float(lon)))
+                         None, lat, lon))
         el.clear()
+    stream.close()
 
     parsed.write_text(json.dumps([{**d, "roads": sorted(d["roads"])} for d in out]))
     return out
@@ -992,7 +1111,6 @@ def p_autobahn(route_roads):
     The records carry a road number, a coordinate and a future flag, so the
     scheduled-works problem that bit the Dutch feed is answered in the data.
     """
-    from concurrent.futures import ThreadPoolExecutor
     want = sorted(r for r in route_roads if re.fullmatch(r"A\d{1,3}", r))[:10]
     if not want:
         return []
@@ -1004,11 +1122,14 @@ def p_autobahn(route_roads):
         try:
             return road, kind, (get(f"{AUTOBAHN}/{road}/services/{kind}", tries=2) or {})
         except Exception:
-            return road, kind, {}
+            return road, kind, None
 
-    out = []
+    out, failed = [], 0
     with ThreadPoolExecutor(max_workers=6) as pool:
         for road, kind, d in pool.map(fetch, jobs):
+            if d is None:
+                failed += 1
+                continue
             for r in d.get(kind, []) or []:
                 if r.get("future"):           # scheduled, not happening yet
                     continue
@@ -1036,7 +1157,10 @@ def p_autobahn(route_roads):
                 out.append(_norm("Germany", r.get("title") or road, typ,
                                  direction=(r.get("subtitle") or "").strip(),
                                  desc=desc[:300], roads={road}, lat=lat, lon=lon))
-    return out
+    if failed == len(jobs):
+        raise RuntimeError("autobahn.de answered none of its requests")
+    return Found(out, [f"Germany: {failed} of {len(jobs)} lookups failed, "
+                       "so some closures may be missing"] if failed else [])
 
 
 # ----------------------------------------------------------------- Belgium
@@ -1094,7 +1218,6 @@ def p_bison_fute(limit=80):
     the freshest few dozen. Older files are long-running works that have not
     been touched in months.
     """
-    from concurrent.futures import ThreadPoolExecutor
     index = get_text(f"{BISON}/?C=M;O=D")
     names = re.findall(r'href="(\d+\.xml)"', index or "")
     if not names:
@@ -1104,13 +1227,19 @@ def p_bison_fute(limit=80):
         try:
             return datex2_parse("France", get_text(f"{BISON}/{n}"))
         except Exception:
-            return []
+            return None
 
-    out = []
+    out, failed = [], 0
     with ThreadPoolExecutor(max_workers=12) as pool:
         for got in pool.map(one, names[:limit]):
-            out += got
-    return out
+            if got is None:
+                failed += 1
+            else:
+                out += got
+    asked = min(limit, len(names))
+    if failed == asked:
+        raise RuntimeError("Bison Fute answered none of its event files")
+    return Found(out, [f"France: {failed} of {asked} event files failed to load"] if failed else [])
 
 
 # ----------------------------------------------------------------- Austria
@@ -1200,8 +1329,8 @@ def p_vegvesen():
                              "Accept": "application/vnd.svv.v2+json;charset=utf-8"})
     try:
         msgs = json.loads(body).get("trafficMessages") or []
-    except Exception:
-        return []
+    except ValueError:
+        raise RuntimeError("Norway: the service answered something other than JSON")
 
     shut = {"roadClosed", "roadClosedForWinter"}
     out = []
@@ -1357,11 +1486,7 @@ DK_LAYERS = ["current-roadwork", "current-blocking-roadwork", "current-events",
 def _dk_layer(name, source):
     """One Danish map layer. They publish every layer twice, .point and
     .line, with the same features in both, so only the points are read."""
-    import xml.sax.saxutils as sx
-    try:
-        d = json.loads(get_text(f"{DK_GEOJSON}/{name}.point.json"))
-    except Exception:
-        return []
+    d = json.loads(get_text(f"{DK_GEOJSON}/{name}.point.json"))
     out = []
     for f in d.get("features") or []:
         pr = f.get("properties") or {}
@@ -1420,10 +1545,16 @@ def p_vejdirektoratet():
     the layer names come from their map's own bundle. Every layer is
     published twice, as points and as lines, carrying the same features.
     """
-    out = []
+    out, failed = [], []
     for name in DK_LAYERS:
-        out += _dk_layer(name, "Denmark")
-    return out
+        try:
+            out += _dk_layer(name, "Denmark")
+        except Exception:
+            failed.append(name)
+    if len(failed) == len(DK_LAYERS):
+        raise RuntimeError("Denmark: no map layer could be read")
+    return Found(out, [f"Denmark: {len(failed)} of {len(DK_LAYERS)} map layers "
+                       "unreadable, so some incidents may be missing"] if failed else [])
 
 
 def p_swedish_via_denmark():
@@ -1460,10 +1591,13 @@ def p_autostrade():
     now_ms = time.time() * 1000
     out = []
 
+    failed = []
+
     def pull(name):
         try:
             d = json.loads(get_text(f"{ASPI}/{name}.json"))
         except Exception:
+            failed.append(name)
             return []
         if isinstance(d, list):
             return d
@@ -1523,7 +1657,10 @@ def p_autostrade():
         out.append(_norm("Italy", f"{(r.get('c_str') or '').upper()} {where}"[:70], typ,
                          r.get("t_des_dir") or "", sgn, "", road_of(r),
                          float(lat) if lat else None, float(lon) if lon else None))
-    return out
+    if len(failed) == 3:
+        raise RuntimeError("Autostrade: none of its three files could be read")
+    return Found(out, [f"Italy: {', '.join(failed)} could not be read, "
+                       "so some of that is missing"] if failed else [])
 
 
 PROVIDERS = [
@@ -1636,46 +1773,42 @@ def providers_for(coords):
     a Dublin to Belfast run overlaps half of Europe, and the route is in two
     countries.
     """
-    step = max(1, len(coords) // 400)
-    thin = coords[::step] + [coords[-1]]
+    sample = thin(coords, 400)
     hits = []
     for pr in PROVIDERS:
         nb = pr.get("not_box")
         if any(_inside(pr["box"], la, lo) and not (nb and _inside(nb, la, lo))
-               for la, lo in thin):
+               for la, lo in sample):
             hits.append(pr)
     return hits
 
 
 def incidents_on_route(route_roads, coords, corridor_miles=4.0, road_points=None):
-    """corridor_miles applies to road-number feeds. Coordinate feeds use a
-    much tighter one, because countries that map every municipal pavement
-    will otherwise bury the motorway closure you actually care about."""
-    """Tie incidents to this route, by whatever the feed gives us."""
+    """Tie incidents to this route, by whatever the feed gives us.
+
+    corridor_miles applies to road-number feeds. Coordinate feeds use a much
+    tighter one, because countries that map every municipal pavement will
+    otherwise bury the motorway closure you actually care about.
+    """
     provs = providers_for(coords)
     if not provs:
         return [], "no closure provider covers this route yet"
 
-    step = max(1, len(coords) // 300)
-    thin = coords[::step]
+    near_coords = Corridor(coords, 0.4)
+    near_roads = Corridor(coords, corridor_miles)
     hits, problems = [], []
 
     for pr in provs:
-        try:
-            found = pr["fn"](route_roads) if pr.get("per_road") else pr["fn"]()
-        except Exception as e:
-            problems.append(f"{pr['name']} FAILED: {str(e)[:60]}")
-            _health_record(pr["name"], 0)
+        found, issues = run_provider(pr, route_roads)
+        problems += issues
+        if found is None:
             continue
-        warn = _health_record(pr["name"], len(found))
-        if warn:
-            problems.append(warn)
         mode = pr.get("match", "roads")
+        corridor = near_coords if mode == "coords" else near_roads
         for i in found:
             if i["lat"] is not None and i["lon"] is not None:
-                limit = 0.4 if mode == "coords" else corridor_miles
-                d = min(haversine_miles((i["lat"], i["lon"]), c) for c in thin)
-                if d <= limit:
+                d = corridor.miles_to(i["lat"], i["lon"])
+                if d is not None:
                     hits.append({**i, "why": f"{d:.1f} mi from your route"})
             elif i["roads"] & route_roads:
                 shared = i["roads"] & route_roads
@@ -1688,9 +1821,8 @@ def incidents_on_route(route_roads, coords, corridor_miles=4.0, road_points=None
 
     hits.sort(key=lambda i: (i["rank"], "somewhere in" in i.get("why", "")))
     if len(hits) > 40:
-        note = f"{len(hits) - 40} further minor items not shown"
+        problems.append(f"{len(hits) - 40} further minor items not shown")
         hits = hits[:40]
-        problems.append(note)
     return hits, ("; ".join(problems) if problems else None)
 
 
@@ -1711,13 +1843,14 @@ def load_fuelfinder(max_age_hours=6):
     fresh = cache.exists() and (time.time() - cache.stat().st_mtime) < max_age_hours * 3600
     if not fresh:
         print("  downloading UK Fuel Finder dataset...", file=sys.stderr)
-        out = subprocess.run(["curl", "-sL", "--max-time", "90", "-A", UA, FF_URL],
-                             capture_output=True, text=True, timeout=120)
-        if out.stdout.count("\n") > 100:
-            cache.write_text(out.stdout)
-        elif not cache.exists():
-            raise RuntimeError("Fuel Finder download failed and no cache available")
-    rows = list(csv.DictReader(io.StringIO(cache.read_text())))
+        fresh_file = CACHE / "fuelfinder.csv.part"
+        try:
+            download(FF_URL, fresh_file, max_time=90, min_bytes=10000)
+            fresh_file.replace(cache)
+        except RuntimeError:
+            if not cache.exists():
+                raise RuntimeError("Fuel Finder download failed and no cache available")
+    rows = list(csv.DictReader(io.StringIO(cache.read_text(errors="replace"))))
     out = []
     for r in rows:
         try:
@@ -1788,7 +1921,7 @@ def _hours(all_day=False, windows=None, closed=False):
             "closed": bool(closed), "open": "", "close": ""}
 
 
-def _hhmm(text, sep=":"):
+def _hhmm(text):
     """'07:30', '7.30', '7:30' to minutes past midnight, or None."""
     m = re.match(r"\s*(\d{1,2})[.:](\d{2})", text or "")
     if not m:
@@ -1818,10 +1951,7 @@ def load_france(max_age_hours=6):
 
     blob = CACHE / "fuel_france.zip"
     if not (blob.exists() and (time.time() - blob.stat().st_mtime) < max_age_hours * 3600):
-        r = subprocess.run(["curl", "-sL", "--max-time", "120", "-A", UA, "-o", str(blob), FR_URL],
-                           capture_output=True, timeout=180)
-        if r.returncode or not blob.exists() or blob.stat().st_size < 10000:
-            raise RuntimeError("prix-carburants download failed")
+        download(FR_URL, blob, max_time=120, min_bytes=10000)
     try:
         with zipfile.ZipFile(blob) as z:
             name = next(n for n in z.namelist() if n.endswith(".xml"))
@@ -1886,6 +2016,8 @@ def load_france(max_age_hours=6):
             "prices": prices, "currency": "EUR",
             "ff_hours": hours, "source": "france",
         })
+    if not out:
+        raise RuntimeError("prix-carburants held no usable forecourts")
     parsed.write_text(json.dumps(out))
     return out
 
@@ -1958,11 +2090,10 @@ def load_spain(max_age_hours=6):
     for attempt in range(2):
         if d is not None:
             break
-        subprocess.run(["curl", "-sL", "--max-time", "240", "-A", UA, "-o", str(raw), ES_URL],
-                       capture_output=True, timeout=300)
         try:
+            download(ES_URL, raw, max_time=240)
             d = json.loads(raw.read_text())
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             raw.unlink(missing_ok=True)
     if d is None:
         raise RuntimeError("Spanish fuel register download was truncated twice")
@@ -2005,6 +2136,8 @@ def load_spain(max_age_hours=6):
             "ff_hours": parse_spanish_hours(r0.get("Horario")),
             "source": "spain",
         })
+    if not out:
+        raise RuntimeError("Spanish register held no usable forecourts")
     parsed.write_text(json.dumps(out))
     return out
 
@@ -2123,7 +2256,7 @@ def ff_row(st, when, holidays=None):
     # applying Christmas hours to any station that did not carry the label.
     if st["ff_hours"].get("bank_holiday") and ff_bank_holiday(st, when, holidays):
         bh = st["ff_hours"].get("bank_holiday") or {}
-        if bh.get("all_day") or (bh.get("open") and bh.get("close")):
+        if bh.get("all_day") or bh.get("closed") or bh.get("windows") or (bh.get("open") and bh.get("close")):
             return bh
     # Portugal publishes a holiday row too, and it is the only other
     # register that does. Thirteen national dates, three of them moving
@@ -2180,64 +2313,57 @@ def ff_open_at(st, when, holidays=None):
     if _in_window(yday, when, from_yesterday=True):
         return True
     h = ff_row(st, when, holidays)
-    if h["all_day"]:
-        return True
     if h.get("closed"):
         return False
     # France and Spain publish days with two windows, because the place
-    # shuts for lunch. Britain's register has one window a day and the
-    # original code could only read that shape, so a Spanish forecourt
-    # open 08:00 to 14:00 and 16:00 to 21:00 would have read as open
-    # straight through the three hours it is shut.
+    # shuts for lunch. Britain's register has one window a day. _in_window
+    # reads both shapes.
+    return _in_window(h, when)
+
+
+def _hhmm_text(minutes):
+    return f"{minutes // 60 % 24:02d}:{minutes % 60:02d}"
+
+
+def _window_end(h, when, from_yesterday=False):
+    """When the window in force on this row ends, as 'HH:MM', or None."""
+    if h.get("all_day"):
+        return None
+    now = when.hour * 60 + when.minute
     if h.get("windows"):
-        now = when.hour * 60 + when.minute
         for o, c in h["windows"]:
-            if (now >= o) if c <= o else (o <= now < c):
-                return True
-        return False
-    if not h["open"] or not h["close"]:
+            overnight = c <= o
+            if from_yesterday:
+                if overnight and now < c:
+                    return _hhmm_text(c)
+            elif (now >= o) if overnight else (o <= now < c):
+                return _hhmm_text(c)
         return None
-    try:
-        o = [int(x) for x in h["open"].split(":")[:2]]
-        c = [int(x) for x in h["close"].split(":")[:2]]
-    except ValueError:
+    if not h.get("close"):
         return None
-    now, start, end = when.hour * 60 + when.minute, o[0] * 60 + o[1], c[0] * 60 + c[1]
-    if end <= start:
-        return now >= start
-    return start <= now < end
+    if from_yesterday:
+        try:
+            start = int(h["open"].split(":")[0]) * 60 + int(h["open"].split(":")[1])
+            end = int(h["close"].split(":")[0]) * 60 + int(h["close"].split(":")[1])
+        except (ValueError, IndexError):
+            return None
+        return h["close"][:5] if end <= start and now < end else None
+    return h["close"][:5] if _in_window(h, when) else None
 
 
 def ff_closes_at(st, when, holidays=None):
-    h = ff_row(st, when, holidays)
-    if h["all_day"]:
-        return None
-    if h.get("windows"):
-        now = when.hour * 60 + when.minute
-        for o, c in h["windows"]:
-            if (now >= o or now < c) if c <= o else (o <= now < c):
-                return f"{c // 60 % 24:02d}:{c % 60:02d}"
-        return None
-    if not h["close"]:
-        return None
-    return h["close"][:5]
+    """When the window the forecourt is in now ends, as 'HH:MM', or None.
 
-
-def fuelfinder_near_route(coords, corridor_miles=3.0):
-    stations = load_fuelfinder()
-    lats = [c[0] for c in coords]; lons = [c[1] for c in coords]
-    pad = corridor_miles / 60.0
-    box = (min(lats) - pad, max(lats) + pad, min(lons) - pad * 1.7, max(lons) + pad * 1.7)
-    near = [s for s in stations if box[0] <= s["lat"] <= box[1] and box[2] <= s["lon"] <= box[3]]
-    step = max(1, len(coords) // 400)
-    thin = coords[::step]
-    out = []
-    for s in near:
-        d = min(haversine_miles((s["lat"], s["lon"]), c) for c in thin)
-        if d <= corridor_miles:
-            s["off_route"] = d
-            out.append(s)
-    return out
+    None means "open all day" or "nothing known", and the caller already
+    knows which from ff_open_at. The overnight tail of yesterday's window is
+    checked first, because ff_open_at counts it: at one in the morning a
+    forecourt open 20:00 to 02:00 is open and shuts at 02:00, and reading
+    only today's row called it open 24 hours.
+    """
+    tail = _window_end(ff_row(st, when - timedelta(days=1), holidays), when, from_yesterday=True)
+    if tail:
+        return tail
+    return _window_end(ff_row(st, when, holidays), when)
 
 
 # ----------------------------------------------------------------- opening hours
@@ -2245,102 +2371,112 @@ def fuelfinder_near_route(coords, corridor_miles=3.0):
 DAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
 
 
-def parse_hours(spec, when):
-    """Is this place open at `when`?  Returns True, False, or None for unknown.
+def _osm_days(daypart):
+    """'Mo-Fr', 'Sa,Su' or 'Fr-Mo' to a set of day codes, or None when any
+    piece is not a plain weekday (PH, Jan-Mar and so on)."""
+    days = set()
+    for chunk in daypart.split(","):
+        chunk = chunk.strip()
+        if "-" in chunk:
+            a, b = chunk.split("-", 1)
+            if a not in DAYS or b not in DAYS:
+                return None
+            i, j = DAYS.index(a), DAYS.index(b)
+            days.update(DAYS[i:j + 1] if i <= j else DAYS[i:] + DAYS[:j + 1])
+        elif chunk in DAYS:
+            days.add(chunk)
+        else:
+            return None
+    return days
 
-    Handles the common OSM forms: 24/7, 'Mo-Fr 06:00-22:00', day lists,
-    multiple rules split by ';', and 'off'. Anything stranger returns None,
-    and None is reported honestly as unknown. Guessing here is how people
-    end up at a locked petrol station.
+
+class _Unreadable(Exception):
+    """The opening_hours string uses something this parser does not read."""
+
+
+def _osm_eval(spec, day, now, tail):
+    """(verdict, end) for one weekday of an OSM opening_hours string.
+
+    verdict is True, False, or None when no rule covers the day. end is the
+    minute the window we are in finishes, or None. With tail=True only the
+    part of an overnight window that falls after midnight counts, which is
+    how yesterday's rule can keep a forecourt open at one in the morning.
+    Later rules override earlier ones, which is the OSM rule.
     """
-    if not spec:
-        return None
-    s = spec.strip()
-    if s in ("24/7", "Mo-Su 00:00-24:00", "00:00-24:00"):
-        return True
-
-    today = DAYS[when.weekday()]
-    minutes_now = when.hour * 60 + when.minute
-    verdict = None
-
-    for rule in s.split(";"):
+    verdict, end = None, None
+    for rule in spec.split(";"):
         rule = rule.strip()
         if not rule:
             continue
         m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", rule)
         daypart, timepart = m.group(1).strip(), m.group(2).strip()
-
         if daypart:
-            days = set()
-            for chunk in daypart.split(","):
-                chunk = chunk.strip()
-                if "-" in chunk:
-                    a, b = chunk.split("-", 1)
-                    if a in DAYS and b in DAYS:
-                        i, j = DAYS.index(a), DAYS.index(b)
-                        days.update(DAYS[i:j + 1] if i <= j else DAYS[i:] + DAYS[:j + 1])
-                    else:
-                        return None
-                elif chunk in DAYS:
-                    days.add(chunk)
-                else:
-                    return None
-            if today not in days:
+            days = _osm_days(daypart)
+            if days is None:
+                raise _Unreadable
+            if day not in days:
                 continue
         # no daypart means the rule applies every day
-
         if timepart.lower() in ("off", "closed"):
-            verdict = False
+            verdict, end = False, None
             continue
         if timepart == "24/7":
-            verdict = True
+            verdict, end = not tail, None
             continue
-
         windows = re.findall(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", timepart)
         if not windows:
-            return None
-        hit = False
+            raise _Unreadable
+        verdict, end = False, None
         for h1, m1, h2, m2 in windows:
-            start = int(h1) * 60 + int(m1)
-            end = int(h2) * 60 + int(m2)
-            if end <= start:  # crosses midnight
-                if minutes_now >= start or minutes_now < end:
-                    hit = True
-            elif start <= minutes_now < end:
-                hit = True
-        # Later rules override earlier ones, which is the OSM rule. Returning
-        # on the first match read "Mo-Su 06:00-22:00; Su off" as open on a
-        # Sunday, because the Su off never got a turn.
-        verdict = hit
+            start, stop = int(h1) * 60 + int(m1), int(h2) * 60 + int(m2)
+            overnight = stop <= start
+            if tail:
+                inside = overnight and now < stop
+            else:
+                inside = now >= start if overnight else start <= now < stop
+            if inside:
+                verdict, end = True, stop
+    return verdict, end
 
-    return verdict
+
+def _osm_open(spec, when):
+    """(open, closes 'HH:MM' or None) for an OSM opening_hours string."""
+    if not spec:
+        return None, None
+    s = spec.strip()
+    if s in ("24/7", "Mo-Su 00:00-24:00", "00:00-24:00"):
+        return True, None
+    now = when.hour * 60 + when.minute
+    try:
+        # Yesterday's overnight window comes first: it is the reason a
+        # forecourt is open at 01:00 when today's rule has not started yet.
+        try:
+            carried, end = _osm_eval(s, DAYS[(when - timedelta(days=1)).weekday()], now, True)
+        except _Unreadable:
+            carried = False         # yesterday's odd rule says nothing about today
+        if carried:
+            return True, _hhmm_text(end)
+        verdict, end = _osm_eval(s, DAYS[when.weekday()], now, False)
+    except _Unreadable:
+        return None, None
+    return verdict, (_hhmm_text(end) if verdict and end is not None else None)
+
+
+def parse_hours(spec, when):
+    """Is this place open at `when`?  Returns True, False, or None for unknown.
+
+    Handles the common OSM forms: 24/7, 'Mo-Fr 06:00-22:00', day lists,
+    several windows in a day, overnight windows, multiple rules split by ';',
+    and 'off'. Anything stranger returns None, and None is reported honestly
+    as unknown. Guessing here is how people end up at a locked petrol station.
+    """
+    return _osm_open(spec, when)[0]
 
 
 def closes_at(spec, when):
-    """Best guess at today's closing time, for the warning line."""
-    if not spec or spec.strip() == "24/7":
-        return None
-    today = DAYS[when.weekday()]
-    for rule in spec.split(";"):
-        rule = rule.strip()
-        m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", rule)
-        daypart, timepart = m.group(1).strip(), m.group(2).strip()
-        if daypart:
-            days = set()
-            for chunk in daypart.split(","):
-                if "-" in chunk:
-                    a, b = chunk.split("-", 1)
-                    if a in DAYS and b in DAYS:
-                        i, j = DAYS.index(a), DAYS.index(b)
-                        days.update(DAYS[i:j + 1] if i <= j else DAYS[i:] + DAYS[:j + 1])
-                elif chunk.strip() in DAYS:
-                    days.add(chunk.strip())
-            if today not in days:
-                continue
-        w = re.findall(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", timepart)
-        if w:
-            return f"{w[-1][2]}:{w[-1][3]}"
-    return None
+    """When the window the place is in at `when` ends, as 'HH:MM', or None.
+    None also means open all day, or not open."""
+    return _osm_open(spec, when)[1]
 
 
 # ----------------------------------------------------------------- phone handout
@@ -2366,7 +2502,12 @@ def esc(x):
 
 
 def write_plan(path, plan):
-    """A single self-contained page for the passenger's phone.
+    Path(path).write_text(render_plan(plan))
+    return path
+
+
+def render_plan(plan):
+    """A single self-contained page for the passenger's phone, as a string.
 
     No network and no fonts. Opens on a dead signal in Caithness.
 
@@ -2379,21 +2520,20 @@ def write_plan(path, plan):
     # Escape routes. The one part of this page that is for the moment you
     # are already stopped at a closed road, so it comes before everything
     # else and it uses the phone's GPS, which works with no signal at all.
-    esc = plan.get("escapes") or []
+    escapes = plan.get("escapes") or []
     escapes_html = ""
-    if esc:
+    if escapes:
         rows = []
-        for n, e in enumerate(esc):
+        for e in escapes:
+            where = f'<b>mile {e["mile"]:.0f}{" on " + esc(e["road"]) if e["road"] else ""}</b>'
             if e.get("trapped"):
                 rows.append(
-                    f'<div class="esc bad" data-lat="{e["lat"]}" data-lon="{e["lon"]}">'
-                    f'<b>mile {e["mile"]:.0f}{" on " + e["road"] if e["road"] else ""}</b>'
+                    f'<div class="esc bad" data-lat="{e["lat"]}" data-lon="{e["lon"]}">{where}'
                     f'<div class="no">No way round this one. Turn back, or wait it out.</div></div>')
                 continue
-            via = " &rarr; ".join(e["via"]) or "unnumbered local roads"
+            via = " &rarr; ".join(esc(v) for v in e["via"]) or "unnumbered local roads"
             rows.append(
-                f'<div class="esc" data-lat="{e["lat"]}" data-lon="{e["lon"]}">'
-                f'<b>mile {e["mile"]:.0f}{" on " + e["road"] if e["road"] else ""}</b>'
+                f'<div class="esc" data-lat="{e["lat"]}" data-lon="{e["lon"]}">{where}'
                 f'<div class="go">Come off at mile {e["leave_mile"]:.0f}, '
                 f'rejoin at mile {e["rejoin_mile"]:.0f}</div>'
                 f'<div class="via">{via}</div>'
@@ -2512,8 +2652,14 @@ def write_plan(path, plan):
         for s in usable[:6]:
             if s["shuts"]:
                 hh, mm = (int(x) for x in s["shuts"].split(":")[:2])
-                shut = s["eta"].replace(hour=hh % 24, minute=mm)
-                slack = (shut - s["eta"]).total_seconds() / 60
+                # "shuts" is on the forecourt's clock, so the arrival it is
+                # compared with has to be too, or a stop in another zone
+                # gains or loses an hour of slack.
+                arrive_there = s.get("local_eta", s["eta"])
+                shut = arrive_there.replace(hour=hh % 24, minute=mm)
+                if shut <= arrive_there:
+                    shut += timedelta(days=1)       # shuts after midnight
+                slack = (shut - arrive_there).total_seconds() / 60
                 if slack > 0:
                     tol.append(f"<li><b>{esc(s['name'])}</b> is fine if you're up to "
                                f"<b>{int(slack // 60)}h {int(slack % 60)}m</b> late. After that it's shut.</li>")
@@ -2523,7 +2669,7 @@ def write_plan(path, plan):
 
     warn_block = ""
     if plan.get("incident_error"):
-        ws = "".join(f"<li>{w}</li>" for w in plan["incident_error"].split("; "))
+        ws = "".join(f"<li>{esc(w)}</li>" for w in plan["incident_error"].split("; "))
         warn_block = f"<h2>Trust this less</h2><ul class='late'>{ws}</ul>"
 
     if plan.get("unverified_hours"):
@@ -2605,11 +2751,12 @@ color:#eef2f5;border:0;border-radius:10px;margin-bottom:10px}}
 .tel.wide{{display:block;margin:0 0 9px;text-align:center;padding:14px;font-size:17px;font-weight:600}}
 .note{{color:#9aa7b2;font-size:14px;margin-top:10px}}
 </style></head><body>
-<h1>{args.origin} to {args.dest}</h1>
+<h1>{esc(args.origin)} to {esc(args.dest)}</h1>
 <div class="sub">{total_miles:.0f} miles &middot; leave {depart:%a %d %b %H:%M} &middot; arrive about {arrive:%H:%M}{tzline}<br>
 {args.fuel:.0f}% of {args.tank:.0f}{vol} gives you {range_miles:.0f} miles</div>
-{'<div class="big"><div class="t">The plan</div><div class="v">' + pick['name'] + '</div>mile ' + f"{pick['along']:.0f}" + ', about ' + f"{pick['eta']:%H:%M}" + '</div>' if pick else '<div class="big" style="border-left-color:#8c2f2f"><div class="t">The plan</div><div class="v">Fuel before you leave</div>Nothing confirmed open within range.</div>'}
+{'<div class="big"><div class="t">The plan</div><div class="v">' + esc(pick['name']) + '</div>mile ' + f"{pick['along']:.0f}" + ', about ' + f"{pick['eta']:%H:%M}" + '</div>' if pick else '<div class="big" style="border-left-color:#8c2f2f"><div class="t">The plan</div><div class="v">Fuel before you leave</div>Nothing confirmed open within range.</div>'}
 {rr}
+{warn_block}
 {late}
 <h2>Every stop in range</h2>
 {stops_block}
@@ -2618,15 +2765,14 @@ color:#eef2f5;border:0;border-radius:10px;margin-bottom:10px}}
 <h2>If you get a bar of signal</h2>
 <div class="warn">Closures below were live at <b>{datetime.now():%H:%M on %d %b}</b>.
 Anything that happened after that is not in here. On a long run, check once before you set off.</div>
-<div class="roads"><span class="t">Your roads today</span><br><b>{" &middot; ".join(sorted(roads)) if roads else "see the route"}</b><br>
+<div class="roads"><span class="t">Your roads today</span><br><b>{" &middot; ".join(esc(r) for r in sorted(roads)) if roads else "see the route"}</b><br>
 <small>These are the numbers to listen for on the radio.</small></div>
 {phones}
 <div class="foot">Made {datetime.now():%d %b %Y, %H:%M}. Needs no signal.<br>
 {sources}<br>
 Opening hours change. Ring ahead when it matters.</div>
 </body></html>"""
-    Path(path).write_text(doc)
-    return path
+    return doc
 
 
 # Prices are held in the minor unit everywhere, because the British register
@@ -2675,12 +2821,10 @@ def load_italy(max_age_hours=6):
         except ValueError:
             raw.unlink(missing_ok=True)
     if d is None:
-        subprocess.run(["curl", "-sL", "--compressed", "--max-time", "120",
-                        "-A", UA, "-o", str(raw), IT_SNAPSHOT],
-                       capture_output=True, timeout=180)
         try:
+            download(IT_SNAPSHOT, raw, max_time=120, compressed=True)
             d = json.loads(raw.read_text())
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             raw.unlink(missing_ok=True)
             raise RuntimeError("Italian mirror download failed")
 
@@ -2799,7 +2943,6 @@ def enrich_portugal(rows, workers=8, max_age_days=7):
     it learns. DGEG publish four rows: weekdays, Saturday, Sunday and a
     holiday row, which is one more than France and Spain manage.
     """
-    from concurrent.futures import ThreadPoolExecutor
     store = CACHE / "fuel_portugal_hours.json"
     try:
         known = json.loads(store.read_text())
@@ -2811,16 +2954,19 @@ def enrich_portugal(rows, workers=8, max_age_days=7):
             or (known[str(r["pt_id"])].get("at", 0) < fresh)]
 
     def fetch(r):
-        body = get_text(f"{PT_API}/GetDadosPosto?id={r['pt_id']}")
+        # A failed call is not an answer. Storing it as "no hours" would hide
+        # the station's real hours for a week.
         try:
+            body = get_text(f"{PT_API}/GetDadosPosto?id={r['pt_id']}")
             return r["pt_id"], (json.loads(body)["resultado"] or {}).get("HorarioPosto") or {}
         except Exception:
-            return r["pt_id"], {}
+            return r["pt_id"], None
 
     if want:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for pid, h in pool.map(fetch, want):
-                known[str(pid)] = {"at": time.time(), "h": h}
+                if h is not None:
+                    known[str(pid)] = {"at": time.time(), "h": h}
         try:
             store.write_text(json.dumps(known))
         except OSError:
@@ -2845,16 +2991,11 @@ def enrich_portugal(rows, workers=8, max_age_days=7):
 
 def _near(stations, coords, corridor_miles=3.0):
     """Trim a national register to the stations beside this route."""
-    lats = [c[0] for c in coords]; lons = [c[1] for c in coords]
-    pad = corridor_miles / 60.0
-    box = (min(lats) - pad, max(lats) + pad, min(lons) - pad * 1.7, max(lons) + pad * 1.7)
-    near = [s for s in stations if box[0] <= s["lat"] <= box[1] and box[2] <= s["lon"] <= box[3]]
-    step = max(1, len(coords) // 400)
-    thin = coords[::step]
+    corridor = Corridor(coords, corridor_miles, samples=400)
     out = []
-    for st in near:
-        d = min(haversine_miles((st["lat"], st["lon"]), c) for c in thin)
-        if d <= corridor_miles:
+    for st in stations:
+        d = corridor.miles_to(st["lat"], st["lon"])
+        if d is not None:
             out.append({**st, "off_route": d})
     return out
 
@@ -2893,11 +3034,10 @@ def statutory_near_route(coords):
     Madrid crosses three of them and each one stops at its own border, so
     they get merged and the gaps are somebody else's problem.
     """
-    step = max(1, len(coords) // 300)
-    thin = coords[::step] + [coords[-1]]
+    sample = thin(coords, 300)
     found, used, problems = [], [], []
     for reg in FUEL_REGISTERS:
-        if not any(_inside(reg["box"], la, lo) for la, lo in thin):
+        if not any(_inside(reg["box"], la, lo) for la, lo in sample):
             continue
         try:
             rows = _near(reg["load"](), coords)
@@ -3011,7 +3151,6 @@ def escape_routes(route, gh_url, samples=10, radius_miles=1.6):
     Needs a GraphHopper on this machine. It is one routing query per sample
     and nobody should point that at a public server.
     """
-    from concurrent.futures import ThreadPoolExecutor
     # Irish and Highland motorway junctions can be fifteen miles apart, so a
     # diversion often cannot start and finish inside a ten mile window. Widen
     # until one is found. Needing the widest is itself worth reporting.
@@ -3120,6 +3259,9 @@ ZONES = [
     ((41.3, 51.1, -5.2, 9.6), "Europe/Paris", []),
     ((46.3, 49.1, 9.5, 17.2), "Europe/Vienna", []),
     ((45.4, 46.9, 13.3, 16.6), "Europe/Ljubljana", []),
+    # Croatia reaches 19.5E and Italy's box stops at 18.6, so Osijek used to
+    # fall off the table and be judged on the laptop's clock.
+    ((42.3, 46.6, 13.4, 19.5), "Europe/Zagreb", []),
     ((47.2, 55.1, 5.8, 15.1), "Europe/Berlin", []),
     ((54.5, 57.8, 8.0, 15.2), "Europe/Copenhagen", []),
     ((59.7, 70.1, 20.5, 31.6), "Europe/Helsinki",
@@ -3142,12 +3284,16 @@ def zone_for(lat, lon):
         if name == "Europe/Lisbon" and not _in_polygon(PT_OUTLINE, lat, lon):
             continue
         if _inside(box, lat, lon) and not any(_inside(h, lat, lon) for h in holes):
-            try:
-                from zoneinfo import ZoneInfo
-                return ZoneInfo(name)
-            except Exception:
-                return None
+            return _zone(name)
     return None
+
+
+def _zone(name):
+    """A ZoneInfo, or None if this machine has no time zone database."""
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return None
 
 
 # Portugal and Spain are an hour apart and share a 754 mile land border that
@@ -3194,12 +3340,22 @@ def zone_for_station(st, fallback=None):
         # behind the mainland and 600 miles out into the Atlantic.
         if st.get("source") == "spain" and (st.get("lon") or 0) < -12:
             key = "Atlantic/Canary"
-        try:
-            from zoneinfo import ZoneInfo
-            return ZoneInfo(key)
-        except Exception:
-            return fallback
+        return _zone(key) or fallback
     return zone_for(st.get("lat"), st.get("lon")) or fallback
+
+
+def parse_depart(text, tz):
+    """An ISO time as the wall clock where the journey starts.
+
+    Everything downstream compares naive clock times. A string carrying an
+    offset or a Z would otherwise make the departure timezone-aware and the
+    arithmetic would quietly use the wrong hour. Python before 3.11 also
+    rejects a trailing Z.
+    """
+    t = datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        return t
+    return t.astimezone(tz).replace(tzinfo=None) if tz else t.astimezone().replace(tzinfo=None)
 
 
 def local_now(tz):
@@ -3253,7 +3409,7 @@ def build_plan(o):
     # means now where the car is, not where the laptop is.
     start_tz = zone_for(a["lat"], a["lon"])
     end_tz = zone_for(b["lat"], b["lon"])
-    depart = datetime.fromisoformat(o.depart) if o.depart else local_now(start_tz)
+    depart = parse_depart(o.depart, start_tz) if o.depart else local_now(start_tz)
 
     total_miles = r["miles"] + o.detour
     total_hours = r["hours"] * (total_miles / r["miles"] if r["miles"] else 1)
@@ -3336,11 +3492,8 @@ def build_plan(o):
     cum = cumulative_miles(r["coords"])
     scored = []
     for st in stations:
-        best_i, best_d = 0, 1e9
-        for i, c in enumerate(r["coords"]):
-            d = haversine_miles((st["lat"], st["lon"]), c)
-            if d < best_d:
-                best_i, best_d = i, d
+        best_i = nearest_index(st["lat"], st["lon"], r["coords"])
+        best_d = haversine_miles((st["lat"], st["lon"]), r["coords"][best_i])
         along = cum[best_i]
         if along > range_miles or along < 1:
             continue
@@ -3368,7 +3521,8 @@ def build_plan(o):
             shuts = closes_at(st.get("hours"), local_eta)
 
         scored.append({**st, "along": along, "off_route": st.get("off_route", best_d),
-                       "eta": eta, "open": is_open, "shuts": shuts, "bank_holiday": bh})
+                       "eta": eta, "local_eta": local_eta,
+                       "open": is_open, "shuts": shuts, "bank_holiday": bh})
     scored.sort(key=lambda s: -s["along"])
     plan["scored"] = scored
     if getattr(o, "verify", False) and plan["source"] == "fuelfinder":
@@ -3421,10 +3575,9 @@ def build_plan(o):
 def cross_check(stations, coords):
     """Second-source every stop against OpenStreetMap.
 
-     The statutory
-    register is authoritative for the United Kingdom, so anything OSM has that
-    the register does not has very likely closed. Anything in both is as
-    confirmed as it gets without driving there.
+    The statutory register is authoritative for the United Kingdom, so
+    anything OSM has that the register does not has very likely closed.
+    Anything in both is as confirmed as it gets without driving there.
     """
     try:
         osm = fuel_near_route(coords, radius_m=2000)
@@ -3455,7 +3608,8 @@ def plan_json(plan):
                 "open": s["open"], "shuts": s["shuts"], "phone": s.get("phone", ""),
                 "bank_holiday": s.get("bank_holiday"),
                 "off_route": round(s.get("off_route", 0), 1), "toilets": bool(s.get("toilets")),
-                "price_e10": s.get("prices", {}).get("E10")}
+                "price_e10": s.get("prices", {}).get("E10"),
+                "currency": s.get("currency", "GBP")}
     return {
         "from": o.origin, "to": o.dest,
         "miles": round(plan["total_miles"]), "hours": round(plan["total_hours"], 2),
@@ -3465,6 +3619,8 @@ def plan_json(plan):
         "range_miles": round(plan["range_miles"]), "makes_it": plan["makes_it"],
         "roads": sorted(plan["roads"]), "source": plan["source"],
         "blocked": plan["blocked"],
+        # "no incidents" and "every closure feed failed" must not look alike
+        "warnings": (plan.get("incident_error") or "").split("; ") if plan.get("incident_error") else [],
         "escapes": plan.get("escapes") or [],
         "incidents": [{"type": i["type"], "title": i["title"], "direction": i["direction"],
                        "desc": i["desc"][:200], "since": i["start"], "rank": i["rank"],

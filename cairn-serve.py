@@ -66,16 +66,9 @@ def poll_closures():
     for pr in fr.PROVIDERS:
         if pr.get("per_road"):
             continue          # asks per road number, so it needs a route first
-        try:
-            got = pr["fn"]()
-        except Exception as e:
-            problems.append(f"{pr['name']} FAILED: {str(e)[:60]}")
-            fr._health_record(pr["name"], 0)
-            continue
-        warn = fr._health_record(pr["name"], len(got))
-        if warn:
-            problems.append(warn)
-        found += got
+        got, issues = fr.run_provider(pr)
+        problems += issues
+        found += got or []
     with LOCK:
         if found or not STATE["closures"]:
             STATE["closures"] = found
@@ -212,31 +205,36 @@ class H(BaseHTTPRequestHandler):
         if not q.get("from") or not q.get("to"):
             self.send(400, "need from= and to=\n")
             return
-        o = fr.Opts(q["from"], q["to"],
-                    tank=q.get("tank", 55), mpg=q.get("mpg", 42),
-                    fuel=q.get("fuel", 50), reserve=q.get("reserve", 10),
-                    depart=q.get("depart"), detour=q.get("detour", 0),
-                    units=q.get("units", "uk"), offline=str(q.get("offline", "")).lower() in ("1", "true", "yes", "on"),
-                    escapes=q.get("escapes", 0))
+        try:
+            o = fr.Opts(q["from"], q["to"],
+                        tank=q.get("tank", 55), mpg=q.get("mpg", 42),
+                        fuel=q.get("fuel", 50), reserve=q.get("reserve", 10),
+                        depart=q.get("depart"), detour=q.get("detour", 0),
+                        units=q.get("units", "uk"),
+                        offline=str(q.get("offline", "")).lower() in ("1", "true", "yes", "on"),
+                        # each escape point is a routing query on this box
+                        escapes=max(0, min(int(q.get("escapes", 0)), 20)))
+            if o.depart:
+                fr.parse_depart(o.depart, None)
+        except (ValueError, OverflowError):
+            self.send(400, "a number or the depart time could not be read\n")
+            return
         # gh= used to come from the query string, so any caller could point
         # this box at any address on the network and read part of the reply.
         # The routing engine is the operator's choice alone.
         o.gh = GH_URL
-        plan = fr.build_plan(o)
+        try:
+            plan = fr.build_plan(o)
+        finally:
+            # A long-running server would otherwise keep every destination
+            # anybody asked about, in memory, for as long as it ran.
+            fr.LEAKED.clear()
         if path == "/plan":
             self.send(200, json.dumps(fr.plan_json(plan), indent=1), "application/json")
         else:
-            import tempfile, pathlib
-            # One shared filename meant two concurrent requests could swap
-            # results, and a destination is the thing this tool protects.
-            import secrets
-            f = (pathlib.Path(tempfile.gettempdir())
-                 / f"cairn_plan_{secrets.token_hex(8)}.html")
-            fr.write_plan(str(f), plan)
-            try:
-                self.send(200, f.read_bytes(), "text/html; charset=utf-8")
-            finally:
-                f.unlink(missing_ok=True)
+            # Rendered in memory. This used to write the page, destination
+            # and all, to a temporary file and read it back.
+            self.send(200, fr.render_plan(plan), "text/html; charset=utf-8")
 
     # ---- status
 

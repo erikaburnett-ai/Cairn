@@ -63,11 +63,19 @@ class Severity(unittest.TestCase):
         """HAK's navigation is list items too. "Prohodnost cesta" and
         "Vremenski uvjeti" are page labels, and 141 of them were being
         filed as incidents until the parser required a road or a date."""
-        import inspect
-        src = inspect.getsource(fr.p_hak)
-        self.assertIn("otvoren", src, "a reopening must not read as a closure")
-        self.assertIn("trak", src, "Croatian marks the lane with trak")
-        self.assertIn("dionica", src, "and the carriageway with dionica")
+        page = ('<b>A1</b><ul><li>Prohodnost cesta</li><li>Vremenski uvjeti</li>'
+                '<li>Zatvorena je desna traka na A1 od 8:00 do 16:00 sati</li>'
+                '<li>Zatvorena je cesta DC8 zbog poplave u 7:30</li>'
+                '<li>Otvoren je promet na DC220 od 9:15, obilazak ukinut</li></ul>')
+        real = fr.get_text
+        fr.get_text = lambda *a, **k: page
+        try:
+            got = fr.p_hak()
+        finally:
+            fr.get_text = real
+        kinds = sorted(i["type"] for i in got)
+        self.assertEqual(kinds, ["lane closure", "road closure"],
+                         "menu items and the reopening must not become incidents")
 
     def test_the_five_feeds_that_got_this_wrong(self):
         """One case per country that shipped a wrong rank. Five so far, and
@@ -421,7 +429,6 @@ class CachedSeverity(unittest.TestCase):
     does nothing until the cache expires."""
 
     def test_rank_is_recomputed_not_trusted(self):
-        import re as _re
         src = source()
         body = src[src.index("def p_datex2_bulk"):]
         head = body[:body.index("blob = CACHE")]
@@ -499,11 +506,16 @@ class EscapeRoutes(unittest.TestCase):
         self.assertGreaterEqual(sig.parameters["radius_miles"].default, 1.0)
 
     def test_the_handout_carries_them_without_a_network(self):
-        import inspect
-        src = inspect.getsource(fr.write_plan)
-        self.assertIn("escapes_html", src)
-        self.assertIn("geolocation", src, "the page must read GPS, which works unsignalled")
-        self.assertNotIn("https://", src.split("escapes_html")[1][:3000])
+        page = fr.render_plan(_plan(escapes=[
+            {"mile": 41.0, "lat": 57.1, "lon": -4.2, "road": "A9", "trapped": False,
+             "leave_mile": 36.0, "rejoin_mile": 47.0, "extra_miles": 6.0, "via": ["A822"]},
+            {"mile": 80.0, "lat": 57.5, "lon": -4.0, "road": "", "trapped": True, "via": []}]))
+        self.assertIn("If the road ahead is shut", page)
+        self.assertIn("geolocation", page, "the page must read GPS, which works unsignalled")
+        self.assertIn("Come off at mile 36", page)
+        self.assertIn("No way round this one", page)
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
 
 
 class McpServer(unittest.TestCase):
@@ -617,13 +629,67 @@ class FeedTextIsEscaped(unittest.TestCase):
         self.assertEqual(fr.esc(None), "")
 
     def test_the_handout_escapes_what_it_inserts(self):
-        import inspect
-        src = inspect.getsource(fr.write_plan)
-        for field in ('s["name"]', "i['title']", "i['desc']"):
-            idx = src.find(field)
-            self.assertGreater(idx, 0, f"{field} is no longer in the handout")
-            self.assertIn("esc(", src[max(0, idx - 40):idx + 10],
-                          f"{field} reaches the page unescaped")
+        evil = '<img src=x onerror=alert(1)>'
+        plan = _plan(name=evil, incident_error="Germany FAILED: " + evil)
+        plan["hits"][0].update(title=evil, desc=evil, direction=evil)
+        plan["opts"].origin = evil
+        plan["escapes"] = [{"mile": 3.0, "lat": 57.0, "lon": -4.0, "road": evil,
+                            "trapped": False, "leave_mile": 1.0, "rejoin_mile": 5.0,
+                            "extra_miles": 1.0, "via": [evil]}]
+        page = fr.render_plan(plan)
+        self.assertNotIn("<img", page)
+        self.assertIn("&lt;img", page)
+
+
+def _plan(name="Shell Aviemore", incident_error=None, escapes=None):
+    """A finished plan, the shape build_plan returns, for the page tests."""
+    import types
+    eta = datetime(2026, 12, 13, 22, 0)
+    stop = {"name": name, "along": 50.0, "eta": eta, "open": True, "shuts": "02:00",
+            "phone": "01479 810 123", "off_route": 0.1, "toilets": True,
+            "prices": {"E10": 139.9}, "currency": "GBP"}
+    return {"opts": types.SimpleNamespace(origin="Inverness", dest="Thurso", fuel=50, tank=55),
+            "total_miles": 100.0, "total_hours": 2.0, "depart": eta, "arrive": eta,
+            "range_miles": 90.0, "scored": [stop], "vol": "L", "usable_vol": 22.0,
+            "roads": {"A9"}, "coords": [(57.5, -4.2), (58.4, -3.1)], "providers": [],
+            "hits": [{"source": "Traffic Scotland", "type": "road closure", "title": "A9 shut",
+                      "direction": "", "desc": ""}],
+            "incident_error": incident_error, "source": "fuelfinder",
+            "escapes": escapes or []}
+
+
+class HandoutRenders(unittest.TestCase):
+    """The page used to crash on any plan with a stop or an incident: a local
+    list called esc hid the escaping function of the same name. The tests that
+    existed read the function's source and never ran it."""
+
+    def test_a_normal_plan_renders(self):
+        page = fr.render_plan(_plan())
+        self.assertIn("Shell Aviemore", page)
+        self.assertIn("A9 shut", page)
+
+    def test_provider_failures_reach_the_page(self):
+        page = fr.render_plan(_plan(incident_error="Germany FAILED: timeout; Italy: x missing"))
+        self.assertIn("Trust this less", page)
+        self.assertIn("Germany FAILED: timeout", page)
+
+    def test_a_clean_plan_has_no_warning_block(self):
+        self.assertNotIn("Trust this less", fr.render_plan(_plan()))
+
+    def test_late_tolerance_counts_past_midnight(self):
+        """A stop that shuts at 02:00 when you arrive at 22:00 gives four
+        hours, not no line at all."""
+        page = fr.render_plan(_plan())
+        self.assertIn("up to <b>4h 0m</b> late", page)
+
+    def test_write_plan_writes_the_page(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "p.html"
+            fr.write_plan(str(f), _plan())
+            text = f.read_text()
+        self.assertTrue(text.startswith("<!doctype html>"))
+        self.assertIn("Shell Aviemore", text)
 
 
 class CacheKeys(unittest.TestCase):
@@ -719,11 +785,25 @@ class FuelCache(unittest.TestCase):
             fr.CACHE, fr.overpass = real_cache, real_overpass
 
     def test_the_cache_expires(self):
-        self.assertTrue(hasattr(fr, "FUEL_CACHE_DAYS"))
-        src = source()
-        i = src.index("def fuel_near_route")
-        self.assertIn("FUEL_CACHE_DAYS", src[i:i + 900],
-                      "fuel_near_route caches forever")
+        import os, tempfile
+        real_cache, real_overpass = fr.CACHE, fr.overpass
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.overpass = lambda q, **k: calls.append(q) or {"elements": [
+                {"lat": 57.0, "lon": -4.0, "tags": {"name": "Fresh"}}]}
+            coords = [(57.0 + i * 0.01, -4.0) for i in range(30)]
+            try:
+                fr.fuel_near_route(coords)
+                fr.fuel_near_route(coords)
+                self.assertEqual(len(calls), 1, "a fresh cache file was ignored")
+                for f in fr.CACHE.glob("fuel_*.json"):
+                    old = time.time() - (fr.FUEL_CACHE_DAYS + 1) * 86400
+                    os.utime(f, (old, old))
+                fr.fuel_near_route(coords)
+                self.assertEqual(len(calls), 2, "fuel_near_route caches forever")
+            finally:
+                fr.CACHE, fr.overpass = real_cache, real_overpass
 
 
 class Norway(unittest.TestCase):
@@ -1089,6 +1169,303 @@ class NoHoursAtAll(unittest.TestCase):
         self.assertIn('s["open"] is None', src[i:i + 400])
         self.assertNotIn('s["open"] is False', src[i:i + 400])
 
+
+
+
+class RouteGeometry(unittest.TestCase):
+    """Distances to a route were measured to sample points, not to the line."""
+
+    ROUTE = [(55.0 + i * 0.01, -3.0) for i in range(600)]          # a straight road, 0.7 mi apart
+
+    def test_an_incident_on_the_road_between_samples_is_found(self):
+        # 600 points thinned to 300 leaves samples 1.4 miles apart. This one
+        # sits on the road, 0.7 miles from either neighbour.
+        c = fr.Corridor(self.ROUTE, 0.4, samples=300)
+        self.assertIsNotNone(c.miles_to(55.0 + 0.0100 * 1.5, -3.0))
+
+    def test_an_incident_off_the_corridor_is_not(self):
+        c = fr.Corridor(self.ROUTE, 0.4)
+        self.assertIsNone(c.miles_to(55.3, -3.02))     # about 1.2 miles east
+
+    def test_the_distance_is_to_the_line(self):
+        d = fr.Corridor(self.ROUTE, 1.0).miles_to(55.3, -3.01)
+        self.assertAlmostEqual(d, 0.01 * 69.093 * 0.5736, delta=0.02)
+
+    def test_a_single_point_has_a_reach_too(self):
+        c = fr.Corridor([(55.0, -3.0)], 5.0)
+        self.assertIsNotNone(c.miles_to(55.05, -3.0))
+        self.assertIsNone(c.miles_to(55.2, -3.0))
+
+    def test_thinning_keeps_the_destination(self):
+        pts = [(55.0 + i * 0.001, -3.0) for i in range(1000)]
+        self.assertEqual(fr.thin(pts, 90)[-1], pts[-1])
+        self.assertEqual(fr.thin(pts[:5], 90), pts[:5])
+
+    def test_the_fuel_query_reaches_the_destination(self):
+        import tempfile
+        real_cache, real_overpass = fr.CACHE, fr.overpass
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.overpass = lambda q, **k: seen.append(q) or {"elements": []}
+            try:
+                try:
+                    fr.fuel_near_route([(55.0 + i * 0.001, -3.0) for i in range(1000)])
+                except Exception:
+                    pass
+            finally:
+                fr.CACHE, fr.overpass = real_cache, real_overpass
+        self.assertIn("55.99900,-3.00000", seen[0], "the last stretch was never queried")
+
+    def test_the_two_fuel_radii_do_not_share_a_cache_file(self):
+        import tempfile
+        real_cache, real_overpass = fr.CACHE, fr.overpass
+        radii = []
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.overpass = lambda q, **k: radii.append(q) or {"elements": [
+                {"lat": 57.0, "lon": -4.0, "tags": {}}]}
+            coords = [(57.0 + i * 0.01, -4.0) for i in range(30)]
+            try:
+                fr.fuel_near_route(coords, radius_m=3000)
+                fr.fuel_near_route(coords, radius_m=2000)
+            finally:
+                fr.CACHE, fr.overpass = real_cache, real_overpass
+        self.assertEqual(len(radii), 2)
+
+    def test_nearest_index(self):
+        self.assertEqual(fr.nearest_index(55.2501, -3.001, self.ROUTE), 25)
+
+    def test_incidents_between_samples_reach_the_plan(self):
+        got = fr._norm("T", "x", "road closure", lat=55.0 + 0.01 * 301.5, lon=-3.0)
+        pr = {"name": "T", "box": (50.0, 60.0, -9.0, 2.0), "match": "coords", "fn": lambda: [got]}
+        real = fr.PROVIDERS
+        fr.PROVIDERS = [pr]
+        real_health = fr._health_record
+        fr._health_record = lambda *a: None
+        try:
+            hits, err = fr.incidents_on_route(set(), self.ROUTE)
+        finally:
+            fr.PROVIDERS, fr._health_record = real, real_health
+        self.assertEqual(len(hits), 1)
+
+
+class ReviewerFindings(unittest.TestCase):
+    def test_slack_uses_the_forecourts_clock(self):
+        plan = _plan()
+        plan["scored"][0].update(eta=datetime(2026, 12, 13, 15, 0),      # Paris
+                                 local_eta=datetime(2026, 12, 13, 14, 0),  # UK
+                                 shuts="14:30")
+        self.assertIn("up to <b>0h 30m</b> late", fr.render_plan(plan))
+
+    def test_a_bad_coordinate_is_skipped_not_fatal(self):
+        c = fr.Corridor([(51.5, -0.1), (52.5, -1.0)], 4)
+        for bad in ((float("nan"), 0), (float("inf"), 0), (None, None)):
+            self.assertIsNone(c.miles_to(*bad))
+
+    def test_roads_are_escaped(self):
+        plan = _plan()
+        plan["roads"] = {"<img src=x>"}
+        self.assertNotIn("<img", fr.render_plan(plan))
+
+    def test_json_carries_the_warnings(self):
+        plan = _plan(incident_error="Germany FAILED: boom; France FAILED: x")
+        plan["hits"] = []
+        plan.update(opts=fr.Opts("a", "b"), total_miles=1, total_hours=1, makes_it=True,
+                    notes=[], pick=None, blocked=False, tz=None)
+        self.assertEqual(fr.plan_json(plan)["warnings"], ["Germany FAILED: boom", "France FAILED: x"])
+        plan["incident_error"] = None
+        self.assertEqual(fr.plan_json(plan)["warnings"], [])
+
+    def test_an_unreadable_rule_yesterday_does_not_hide_today(self):
+        wed = datetime(2026, 12, 16, 12, 0)
+        self.assertIs(fr.parse_hours("Tu sunrise-sunset; We 08:00-18:00", wed), True)
+
+
+class ClosedHolidayRow(unittest.TestCase):
+    def test_a_register_that_says_shut_on_the_holiday_is_believed(self):
+        days = {d: {"open": "07:00", "close": "22:00", "all_day": False, "windows": [], "closed": False}
+                for d in fr.FF_DAYS}
+        days["bank_holiday"] = fr._hours(closed=True)
+        st = {"ff_hours": days, "lat": 51.5, "lon": -0.1}
+        xmas = datetime(2026, 12, 25, 12, 0)
+        self.assertIs(fr.ff_open_at(st, xmas, {"england-and-wales": {"2026-12-25": "Christmas Day"}}), False)
+
+
+class LocateClosureIsStable(unittest.TestCase):
+    def test_it_uses_one_road_throughout(self):
+        """The first road was picked with sorted() and the second with
+        next(iter(set)), so on a closure naming two of our roads the
+        two steps could disagree, differently on every run."""
+        steps = {"A1": [(55.0 + i * 0.01, -3.0) for i in range(50)],
+                 "A5": [(55.2, -3.2 + i * 0.01) for i in range(50)],
+                 "B2": [(56.5 + i * 0.01, -2.0) for i in range(50)]}
+        inc = {"title": "A1 and B2 closed between A1 and A5", "desc": "", "roads": {"A1", "B2"}}
+        for _ in range(8):
+            lat, lon, how = fr.locate_closure(inc, steps, [])
+            self.assertAlmostEqual(lat, 55.2, delta=0.1, msg=how)
+
+
+class OsmOvernightAndWindows(unittest.TestCase):
+    """Found by a black-box tester: OSM overnight windows ignored the day
+    they began on, and the closing time was the last window's, not the
+    one in force."""
+
+    def test_friday_nights_window_runs_into_saturday(self):
+        self.assertIs(fr.parse_hours("Fr 22:00-02:00", datetime(2026, 12, 19, 1, 0)), True)
+
+    def test_thursday_has_no_window_at_one_on_friday(self):
+        self.assertIs(fr.parse_hours("Fr 22:00-02:00", datetime(2026, 12, 18, 1, 0)), False)
+        self.assertIs(fr.parse_hours("Tu 22:00-02:00", datetime(2026, 12, 15, 1, 0)), False)
+
+    def test_closing_time_is_the_window_you_are_in(self):
+        tue = lambda h: datetime(2026, 12, 15, h, 0)
+        spec = "Mo-Fr 09:00-17:00,19:00-21:00"
+        self.assertEqual(fr.closes_at(spec, tue(10)), "17:00")
+        self.assertEqual(fr.closes_at(spec, tue(20)), "21:00")
+        self.assertIsNone(fr.closes_at(spec, tue(18)))
+
+    def test_overnight_close_after_midnight(self):
+        self.assertEqual(fr.closes_at("Mo-Su 22:00-02:00", datetime(2026, 12, 16, 1, 0)), "02:00")
+        self.assertEqual(fr.closes_at("Mo-Su 22:00-02:00", datetime(2026, 12, 16, 23, 0)), "02:00")
+
+    def test_off_rule_means_no_closing_time(self):
+        self.assertIsNone(fr.closes_at("Mo-Su 06:00-22:00; Su off", datetime(2026, 12, 20, 12, 0)))
+        self.assertIs(fr.parse_hours("Mo-Su 06:00-22:00; Su off", datetime(2026, 12, 20, 12, 0)), False)
+
+    def test_what_it_cannot_read_stays_unknown(self):
+        for spec in ("PH off", "Mo-Fr 08:00-18:00; PH off", "sunrise-sunset"):
+            self.assertIsNone(fr.parse_hours(spec, datetime(2026, 12, 25, 12, 0)), spec)
+
+
+class OvernightClosingTime(unittest.TestCase):
+    def station(self):
+        sat = fr._hours(windows=[[20 * 60, 2 * 60]])
+        return {"ff_hours": {d: (sat if d == "saturday" else fr._hours()) for d in fr.FF_DAYS},
+                "lat": 55.0, "lon": -3.0}
+
+    def test_open_after_midnight_says_when_it_shuts(self):
+        sunday_1am = datetime(2026, 12, 13, 1, 0)
+        st = self.station()
+        self.assertTrue(fr.ff_open_at(st, sunday_1am))
+        self.assertEqual(fr.ff_closes_at(st, sunday_1am), "02:00")
+
+    def test_the_evening_window_still_reports_its_end(self):
+        sat_9pm = datetime(2026, 12, 12, 21, 0)
+        self.assertEqual(fr.ff_closes_at(self.station(), sat_9pm), "02:00")
+
+    def test_a_shut_forecourt_reports_no_closing_time(self):
+        st = {"ff_hours": {d: {"open": "07:00", "close": "23:00", "all_day": False,
+                               "windows": [], "closed": False} for d in fr.FF_DAYS}}
+        self.assertIsNone(fr.ff_closes_at(st, datetime(2026, 12, 14, 2, 38)))
+        self.assertEqual(fr.ff_closes_at(st, datetime(2026, 12, 14, 9, 0)), "23:00")
+
+    def test_a_closed_row_is_shut_not_unknown(self):
+        st = {"ff_hours": {d: fr._hours(closed=True) for d in fr.FF_DAYS}}
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 13, 12, 0)), False)
+
+
+class PartialFailureIsSaid(unittest.TestCase):
+    """A provider that swallowed failed requests reported what was left as
+    the whole answer, so a dead lookup read as a clear road."""
+
+    def test_germany_warns_when_some_lookups_fail(self):
+        real = fr.get
+        def flaky(url, **k):
+            if "closure" in url:
+                raise RuntimeError("down")
+            return {"roadworks": [], "warning": []}
+        fr.get = flaky
+        try:
+            got = fr.p_autobahn({"A7"})
+        finally:
+            fr.get = real
+        self.assertEqual(got, [])
+        self.assertTrue(got.warnings and "1 of 3" in got.warnings[0])
+
+    def test_germany_raises_when_all_fail(self):
+        real = fr.get
+        def dead(url, **k):
+            raise RuntimeError("down")
+        fr.get = dead
+        try:
+            with self.assertRaises(RuntimeError):
+                fr.p_autobahn({"A7"})
+        finally:
+            fr.get = real
+
+    def test_denmark_raises_when_no_layer_reads(self):
+        real = fr.get_text
+        def dead(url, **k):
+            raise RuntimeError("down")
+        fr.get_text = dead
+        try:
+            with self.assertRaises(RuntimeError):
+                fr.p_vejdirektoratet()
+        finally:
+            fr.get_text = real
+
+    def test_run_provider_hands_the_warnings_on(self):
+        real = fr._health_record
+        fr._health_record = lambda *a: None
+        try:
+            pr = {"name": "X", "fn": lambda: fr.Found([], ["X: 2 of 5 failed"])}
+            got, issues = fr.run_provider(pr)
+            self.assertEqual(issues, ["X: 2 of 5 failed"])
+            boom = {"name": "X", "fn": lambda: 1 / 0}
+            got, issues = fr.run_provider(boom)
+            self.assertIsNone(got)
+            self.assertIn("X FAILED", issues[0])
+        finally:
+            fr._health_record = real
+
+    def test_a_failed_portuguese_call_is_not_remembered_as_no_hours(self):
+        import tempfile
+        real_cache, real_text = fr.CACHE, fr.get_text
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            def dead(url, **k):
+                raise RuntimeError("down")
+            fr.get_text = dead
+            try:
+                fr.enrich_portugal([{"pt_id": 7}])
+                self.assertFalse((Path(d) / "fuel_portugal_hours.json").exists()
+                                 and "7" in (Path(d) / "fuel_portugal_hours.json").read_text())
+            finally:
+                fr.CACHE, fr.get_text = real_cache, real_text
+
+
+class DepartureTimes(unittest.TestCase):
+    def test_a_naive_time_is_the_wall_clock_there(self):
+        self.assertEqual(fr.parse_depart("2026-12-13T17:30", None), datetime(2026, 12, 13, 17, 30))
+
+    def test_z_and_offsets_are_converted_to_the_start_zone(self):
+        lisbon = fr.zone_for(38.7, -9.1)
+        self.assertEqual(fr.parse_depart("2026-07-13T17:30Z", lisbon), datetime(2026, 7, 13, 18, 30))
+        self.assertEqual(fr.parse_depart("2026-12-13T17:30+01:00", lisbon), datetime(2026, 12, 13, 16, 30))
+
+    def test_eastern_croatia_has_a_clock(self):
+        self.assertEqual(fr.zone_for(45.55, 18.69).key, "Europe/Zagreb")   # Osijek
+
+
+class StreamedBulkFeed(unittest.TestCase):
+    def test_a_gzipped_feed_is_read_without_loading_it_whole(self):
+        import gzip, tempfile
+        xml = ('<d xmlns:sit="x"><situationRecord><overallStartTime>2020-01-01T00:00:00Z'
+               '</overallStartTime><latitude>52.1</latitude><longitude>5.1</longitude>'
+               '<roadName>A2</roadName><causeType>accident</causeType></situationRecord>'
+               '<situationRecord><latitude>nonsense</latitude><longitude>5</longitude>'
+               '</situationRecord></d>')
+        real_cache, real_dl = fr.CACHE, fr.download
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.download = lambda url, dest, **k: Path(dest).write_bytes(gzip.compress(xml.encode()))
+            try:
+                got = fr.p_datex2_bulk("NL test", "http://x.invalid/f.xml.gz")
+            finally:
+                fr.CACHE, fr.download = real_cache, real_dl
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["title"], "A2")
 
 
 # ----------------------------------------------------------------- live

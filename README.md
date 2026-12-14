@@ -542,11 +542,11 @@ python3 test_cairn.py          # logic only, no network, instant
 python3 test_cairn.py --live   # also hits every live feed
 ```
 
-131 tests. The live ones break when a source changes its format, which is what
+182 tests, 14 of them live. The live ones break when a source changes its format, which is what
 they are for. Several exist because of a bug that shipped: five feeds reported
 a coned-off lane as a shut road, two early returns swallowed the `--out` file
-without saying so, and cached incidents kept a severity judgement that had
-since been corrected.
+without saying so, the phone page crashed on any plan with a stop on it, and
+cached incidents kept a severity judgement that had since been corrected.
 
 ## Provider health
 

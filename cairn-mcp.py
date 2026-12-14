@@ -223,15 +223,9 @@ def t_road_closures(a):
         nb = pr.get("not_box")
         if at and nb and c._inside(nb, *at):
             continue
-        try:
-            got = pr["fn"]()
-        except Exception as e:
-            problems.append(f"{pr['name']}: {str(e)[:60]}")
-            continue
-        warn = c._health_record(pr["name"], len(got))
-        if warn:
-            problems.append(warn)
-        for i in got:
+        got, issues = c.run_provider(pr)
+        problems += issues
+        for i in got or []:
             if i["roads"] & roads:
                 found.append({"country": pr["name"], "type": i["type"],
                               "title": i["title"], "roads": sorted(i["roads"]),
@@ -251,7 +245,11 @@ def t_road_closures(a):
 def t_forecourts_near(a):
     need(a, "at")
     lat, lon = point(a["at"])
-    when = when_from(a) or datetime.now()
+    # "Now" is now where the forecourts are, and a time typed without an offset
+    # is read the same way. The laptop's own clock answers neither.
+    when_from(a)                                  # a bad time is refused with a sentence
+    tz = c.zone_for(lat, lon)
+    when = c.parse_depart(a["when"], tz) if a.get("when") else c.local_now(tz)
     radius = number(a, "radius_miles", 5)
     limit = int(number(a, "limit", 12))
 
@@ -285,7 +283,7 @@ def t_forecourts_near(a):
             is_open, shuts = c.ff_open_at(s, when, hol), c.ff_closes_at(s, when, hol)
             bh = c.ff_bank_holiday(s, when, hol)
         else:
-            is_open, shuts = c.parse_hours(s.get("hours"), when), None
+            is_open, shuts = c.parse_hours(s.get("hours"), when), c.closes_at(s.get("hours"), when)
             bh = None
         out.append({"name": s["name"], "lat": s["lat"], "lon": s["lon"],
                     "miles_away": round(d, 2), "open": is_open, "shuts": shuts,
