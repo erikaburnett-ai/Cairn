@@ -2468,6 +2468,21 @@ def _osm_eval(spec, day, now, tail):
     return verdict, end
 
 
+def _osm_off(spec, day):
+    """True when the last rule that names this weekday says it is off."""
+    off = False
+    for rule in spec.split(";"):
+        m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", rule.strip())
+        daypart, timepart = m.group(1).strip(), m.group(2).strip()
+        if daypart:
+            days = _osm_days(daypart)
+            if days is None or day not in days:
+                continue
+        # no daypart means the rule applies every day
+        off = timepart.lower() in ("off", "closed")
+    return off
+
+
 def _osm_open(spec, when):
     """(open, closes 'HH:MM' or None) for an OSM opening_hours string."""
     if not spec:
@@ -2483,7 +2498,11 @@ def _osm_open(spec, when):
             carried, end = _osm_eval(s, DAYS[(when - timedelta(days=1)).weekday()], now, True)
         except _Unreadable:
             carried = False         # yesterday's odd rule says nothing about today
-        if carried:
+        # An "off" rule for today shuts the whole day, including the part of
+        # yesterday's window that runs past midnight. That is the OSM
+        # specification, and what opening_hours.js does: "Mo-Sa 08:00-02:00;
+        # Su off" is shut at 01:00 on Sunday.
+        if carried and not _osm_off(s, DAYS[when.weekday()]):
             return True, _hhmm_text(end)
         verdict, end = _osm_eval(s, DAYS[when.weekday()], now, False)
     except _Unreadable:

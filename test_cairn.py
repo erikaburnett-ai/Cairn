@@ -1369,6 +1369,15 @@ class OsmOvernightAndWindows(unittest.TestCase):
         self.assertIs(fr.parse_hours("Fr 22:00-02:00", datetime(2026, 12, 18, 1, 0)), False)
         self.assertIs(fr.parse_hours("Tu 22:00-02:00", datetime(2026, 12, 15, 1, 0)), False)
 
+    def test_sunday_off_shuts_saturdays_window_after_midnight(self):
+        """The OSM specification: an off rule covers the whole day, so the
+        part of Saturday's window past midnight is shut too."""
+        spec = "Mo-Sa 08:00-02:00; Su off"
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 1, 0)), False)
+        self.assertIsNone(fr.closes_at(spec, datetime(2026, 12, 13, 1, 0)))
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 12, 23, 0)), True)
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 12, 1, 0)), True)
+
     def test_closing_time_is_the_window_you_are_in(self):
         tue = lambda h: datetime(2026, 12, 15, h, 0)
         spec = "Mo-Fr 09:00-17:00,19:00-21:00"
