@@ -23,8 +23,8 @@ Before you write it, check four things about the feed:
 1. Does it parse, and how many records does it return? Zero is dead.
 2. How many records carry a road number? How many carry coordinates? A feed
    with neither cannot be matched to a route.
-3. Are the dates current? Read the whole distribution before you decide; one sample proves nothing. Long
-   roadworks legitimately carry old dates.
+3. Are the dates current? Read the whole spread of dates before you decide,
+   because one sample proves nothing and long roadworks carry old dates.
 4. **Does it tell a closed lane apart from a closed road?** Read the next
    section before you answer.
 
@@ -50,7 +50,7 @@ for the public route before writing a country off.
 
 ## House rules
 
-- **Standard library only.** No dependencies, in either file.
+- **Standard library only.** No dependencies, in any of the three Python files.
 - **Tests pass.** `python3 test_cairn.py` before you open the pull request.
   `--live` hits the real feeds and is expected to break when a source changes.
 - **A silent failure is worse than a crash.** A scraped page that gets

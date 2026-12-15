@@ -1748,7 +1748,7 @@ class PlanFixtures:
         def reroute(a, b, points, gh, **k):
             self.calls["reroute"] += 1
             return {"miles": fr.cumulative_miles(self.DIVERSION)[-1], "hours": 1.6,
-                    "coords": self.DIVERSION, "roads": {"A7"}, "blocked": []}
+                    "coords": self.DIVERSION, "roads": {"A7"}, "blocked": len(points)}
         def statutory(coords, offline=False):
             self.calls["stations_on"] = coords
             return [dict(st) for st in self.STATIONS], ["test"], []
@@ -1773,8 +1773,8 @@ class PlanFixtures:
         with ExitStack() as stack:
             for name, fn in patches.items():
                 stack.enter_context(mock.patch.object(fr, name, fn))
-            o = fr.Opts("A", "B", tank=10, mpg=42, fuel=50, reserve=10,
-                        depart="2026-12-15 09:00", **opts)
+            o = fr.Opts("A", "B", **{"tank": 10, "mpg": 42, "fuel": 50, "reserve": 10,
+                                     "depart": "2026-12-15 09:00", **opts})
             return fr.build_plan(o)
 
 
@@ -2227,6 +2227,13 @@ class WhenNothingPublishesHours(PlanFixtures, unittest.TestCase):
         self.assertIn("hours not published", page)
         self.assertNotIn("Fuel before you leave", page)
 
+    def test_the_page_credits_every_source_used(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        plan["source"] = "fuelfinder,osm"
+        page = fr.render_plan(plan)
+        self.assertIn("Open Government Licence", page)
+        self.assertIn("OpenStreetMap, Open Database Licence", page)
+
 
 class SmallerBugs(TempCache, unittest.TestCase):
 
@@ -2276,14 +2283,24 @@ class SmallerBugs(TempCache, unittest.TestCase):
         fr.Opts("A", "B", fuel=8, reserve=10)      # running on the reserve is allowed
 
     def test_one_stormy_night_does_not_set_normal_for_ever(self):
-        real = fr.HEALTH
+        from unittest import mock
+        real, clock = fr.HEALTH, [1_000_000.0]
         fr.HEALTH = fr.CACHE / "health.json"
         try:
-            fr._health_record("Feed", 200)
-            for _ in range(25):
-                fr._health_record("Feed", 25)
-            self.assertIsNone(fr._health_record("Feed", 25))
-            self.assertIsNotNone(fr._health_record("Feed", 0))
+            with mock.patch.object(fr.time, "time", lambda: clock[0]):
+                fr._health_record("Feed", 200)
+                # A server polling every four minutes for a day still warns:
+                # a collapse is not forgotten by being looked at often.
+                for _ in range(360):
+                    clock[0] += 240
+                    warn = fr._health_record("Feed", 25)
+                self.assertIsNotNone(warn)
+                # A quiet week later, 25 is normal again.
+                for _ in range(7):
+                    clock[0] += 86400
+                    warn = fr._health_record("Feed", 25)
+                self.assertIsNone(warn)
+                self.assertIsNotNone(fr._health_record("Feed", 0))
         finally:
             fr.HEALTH = real
 
@@ -2304,11 +2321,88 @@ class SmallerBugs(TempCache, unittest.TestCase):
         (fr.CACHE / "fuelfinder.csv").write_text(_ff_csv([_ff_station("Blank toilets")]))
         self.assertIsNone(fr.load_fuelfinder()[0]["toilets"])
 
-    def test_the_credit_names_every_source_used(self):
-        plan = {"source": "fuelfinder,osm"}
-        credit = " ".join(fr.FUEL_CREDIT[k] for k in plan["source"].split(","))
-        self.assertIn("Open Government Licence", credit)
-        self.assertIn("OpenStreetMap", credit)
+
+
+class ForecourtsOutsideTheRegister(TempCache, unittest.TestCase):
+    """The British register's box takes in Donegal, so asking the MCP tool
+    for forecourts near Creeslough found only Northern Irish ones, or
+    nothing, and never asked OpenStreetMap for the Irish ones."""
+
+    def setUp(self):
+        super().setUp()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "cairn_mcp", Path(fr.__file__).parent / "cairn-mcp.py")
+        self.mcp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mcp)
+        self.real = (fr.FUEL_REGISTERS, fr.fuel_near_route)
+        derry = {"name": "Derry", "lat": 55.0, "lon": -7.32, "source": "fuelfinder",
+                 "ff_hours": {d: fr._hours(all_day=True) for d in fr.FF_DAYS}}
+        fr.FUEL_REGISTERS = [{"name": "UK Fuel Finder", "key": "fuelfinder",
+                              "box": (49.8, 61.0, -8.7, 2.0), "load": lambda: [derry]}]
+        self.asked = []
+        fr.fuel_near_route = lambda c, radius_m=3000, offline=False: self.asked.append(c) or [
+            {"name": "Creeslough", "lat": 55.12, "lon": -7.91, "hours": None}]
+
+    def tearDown(self):
+        fr.FUEL_REGISTERS, fr.fuel_near_route = self.real
+        super().tearDown()
+
+    def test_openstreetmap_is_asked_where_the_register_is_far_away(self):
+        got = self.mcp.t_forecourts_near({"at": "55.12,-7.91", "radius_miles": 30,
+                                          "when": "2026-12-31T10:00"})
+        names = [f["name"] for f in got["forecourts"]]
+        self.assertEqual(names[0], "Creeslough")
+        self.assertIn("Derry", names)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_register_forecourt_close_by_is_enough(self):
+        got = self.mcp.t_forecourts_near({"at": "55.01,-7.32", "radius_miles": 5,
+                                          "when": "2026-12-31T10:00"})
+        self.assertEqual([f["name"] for f in got["forecourts"]], ["Derry"])
+        self.assertEqual(self.asked, [])
+
+
+class AlreadyOnTheReserve(PlanFixtures, unittest.TestCase):
+    """With the tank already below the reserve the range came out below
+    zero, nothing counted as reachable, and the plan said to fuel before
+    setting off, which is the one thing a driver on the reserve cannot do."""
+
+    STATIONS = [{"name": f"Mile {m}", "lat": 55.0 + m / 69.0, "lon": -3.2, "hours": "24/7"}
+                for m in (6, 12, 40)]
+
+    def test_the_nearest_reachable_stop_is_the_plan(self):
+        # 8 litres left in a 100 litre tank with a 10 litre reserve.
+        plan = self.run_plan(gh="http://localhost:8989", fuel=8, tank=100)
+        self.assertTrue(plan["on_reserve"])
+        self.assertGreater(plan["reach_miles"], 0)
+        self.assertTrue(plan["scored"])
+        self.assertEqual(plan["pick"]["name"], min(plan["scored"], key=lambda s: s["along"])["name"])
+        self.assertTrue(any("already at or below" in n for n in plan["notes"]))
+        page = fr.render_plan(plan)
+        self.assertIn("already on your reserve", page)
+        self.assertNotIn("Fuel before you leave", page)
+        self.assertTrue(fr.plan_json(plan)["on_reserve"])
+
+    def test_above_the_reserve_nothing_changes(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        self.assertFalse(plan["on_reserve"])
+        self.assertEqual(plan["reach_miles"], plan["range_miles"])
+
+
+class NothingNearTheRoad(PlanFixtures, unittest.TestCase):
+    """When every lookup answered and found nothing, the plan said the fuel
+    lookup had failed, which sends a driver off to retry instead of to fill
+    up before leaving."""
+
+    STATIONS = []
+
+    def test_an_empty_answer_is_an_answer(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        self.assertIsNotNone(plan["source"])
+        self.assertEqual(plan["scored"], [])
+        self.assertIsNone(plan["pick"])
+        self.assertTrue(self.calls["osm"], "OpenStreetMap was asked about the bare road")
 
 
 if __name__ == "__main__":

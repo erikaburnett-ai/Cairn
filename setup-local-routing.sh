@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Self-hosted routing for Cairn, so journeys never leave the machine.
 #
-# Picks whichever engine the machine can actually run:
-#   Docker present  -> OSRM        (fastest routing, heaviest setup)
+# Picks whichever engine the machine can run:
+#   Docker present  -> OSRM        (fast routing, heavier setup)
 #   Java present    -> GraphHopper (one JAR, no Docker needed)
 #   Neither         -> tells you what to install and stops
+# ENGINE=graphhopper forces GraphHopper even where Docker is present. Only
+# GraphHopper can route around a closure, so use it for --gh and --escapes.
 #
-# Afterwards:  python3 cairn.py --osrm http://localhost:8989 --offline ...
+# Afterwards:
+#   GraphHopper:  python3 cairn.py --gh http://localhost:8989 --offline ...
+#   OSRM:         python3 cairn.py --osrm http://localhost:5000 --offline ...
 set -euo pipefail
 
 REGION="${1:-scotland}"            # scotland | england | wales | ireland | great-britain
@@ -24,10 +28,9 @@ case "$REGION" in
 esac
 PBF="$(basename "$URL")"
 
-# Each region gets its own port, config and graph folder. They shared one
-# before, so building Ireland after Great Britain walked into the British
-# graph and GraphHopper refused to start with an unhelpful message. Two
-# regions can now be built once and either served on demand.
+# Each region gets its own port, config and graph folder, so two regions can
+# be built once and either served on demand. A shared graph folder makes
+# GraphHopper refuse to start with an unhelpful message.
 case "$REGION" in
   scotland)      PORT=8989 ;;
   great-britain) PORT=8989 ;;
@@ -66,7 +69,14 @@ for h in "$HOME"/.local/java/jdk-*/Contents/Home "$HOME"/.local/java/jdk-*; do
   [ -x "$h/bin/java" ] && export JAVA_HOME="$h" && export PATH="$h/bin:$PATH" && break
 done
 
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+ENGINE="${ENGINE:-}"
+if [ "$ENGINE" = "graphhopper" ] && ! command -v java >/dev/null 2>&1; then
+  echo "[2/3] ENGINE=graphhopper was asked for, but Java is not installed."
+  ENGINE=""
+fi
+if [ "$ENGINE" = "graphhopper" ]; then
+  :
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   ENGINE=osrm
 elif command -v java >/dev/null 2>&1; then
   ENGINE=graphhopper
@@ -105,7 +115,8 @@ if [ "$ENGINE" = "osrm" ]; then
     docker run --rm -v "$DIR:/data" osrm/osrm-backend osrm-partition "/data/$BASE.osrm"
     docker run --rm -v "$DIR:/data" osrm/osrm-backend osrm-customize "/data/$BASE.osrm"
   fi
-  echo "[3/3] Starting OSRM on http://localhost:8989"
+  echo "[3/3] Starting OSRM on http://localhost:5000"
+  echo "      Then: python3 cairn.py --osrm http://localhost:5000 ..."
   echo "      Leave this window open. Ctrl-C to stop."
   exec docker run --rm -t -i -p 5000:5000 -v "$DIR:/data" osrm/osrm-backend \
     osrm-routed --algorithm mld "/data/$BASE.osrm"
@@ -145,13 +156,14 @@ YML
   fi
   echo "[3/3] Starting GraphHopper on http://localhost:$PORT"
   echo "      First run builds a routing graph and takes several minutes."
+  echo "      Then: python3 cairn.py --gh http://localhost:$PORT ..."
   echo "      Leave this window open. Ctrl-C to stop."
   HEAP=4g
-case "$REGION" in great-britain) HEAP=8g ;; ireland) HEAP=5g ;; esac
-echo "      Heap: $HEAP"
-if [ "${IMPORT_ONLY:-}" = "1" ]; then
-  echo "      IMPORT_ONLY set: building the graph and stopping."
-  exec java -Xmx$HEAP -jar "$JAR" import "$CONF"
-fi
-exec java -Xmx$HEAP -jar "$JAR" server "$CONF"
+  case "$REGION" in great-britain) HEAP=8g ;; ireland) HEAP=5g ;; esac
+  echo "      Heap: $HEAP"
+  if [ "${IMPORT_ONLY:-}" = "1" ]; then
+    echo "      IMPORT_ONLY set: building the graph and stopping."
+    exec java -Xmx$HEAP -jar "$JAR" import "$CONF"
+  fi
+  exec java -Xmx$HEAP -jar "$JAR" server "$CONF"
 fi

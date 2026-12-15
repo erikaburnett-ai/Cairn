@@ -50,13 +50,14 @@ JOURNEY = {
                    "Where the journey starts. A place name, a UK postcode, "
                    "or 'lat,lon'. Coordinates reveal nothing to a geocoder."},
         "destination": {"type": "string", "description": "Same forms as origin."},
-        "tank_litres": {"type": "number", "default": 55},
+        "tank_litres": {"type": "number", "default": 55, "description":
+                        "Tank size in litres, or in US gallons when units is 'us'."},
         "mpg": {"type": "number", "default": 42, "description":
                 "Fuel consumption. UK gallons unless units is 'us'."},
         "fuel_percent": {"type": "number", "default": 50, "description":
                          "How full the tank is now, 0 to 100."},
         "reserve_percent": {"type": "number", "default": 10, "description":
-                            "The level the driver refuses to go below."},
+                            "Percent of the tank the driver wants left on arrival."},
         "depart": {"type": "string", "description":
                    "ISO 8601 departure time. Defaults to now, in the time "
                    "zone where the journey starts. Opening hours are checked "
@@ -82,7 +83,9 @@ TOOLS = [
         "distance, time, range, every reachable forecourt with its opening "
         "state and prices, live closures on the roads used, and any "
         "diversion. Covers the UK, Norway and 14 EU member states for "
-        "closures, and five national fuel registers.",
+        "closures. Forecourts come from five national fuel registers, and "
+        "from OpenStreetMap wherever no register covers the road, Ireland "
+        "included.",
      "inputSchema": JOURNEY},
 
     {"name": "road_closures",
@@ -271,9 +274,18 @@ def t_forecourts_near(a):
             stations += rows
         except Exception as e:
             notes.append(f"{reg['name']} unavailable: {str(e)[:60]}")
-    if not stations:
+    # A register's box is a rectangle, so the British one takes in Donegal
+    # and the French one Jersey. When no register forecourt is within half
+    # the radius, the point is taken as outside the register's real cover
+    # and OpenStreetMap is asked as well.
+    near = max(2.0, radius / 2)
+    if not any(c.haversine_miles((lat, lon), (s["lat"], s["lon"])) <= near
+               for s in stations):
         try:
-            stations = c.fuel_near_route(here, radius_m=int(radius * 1609))
+            found = c.fuel_near_route(here, radius_m=int(radius * 1609))
+            stations += [s for s in found if not any(
+                c.haversine_miles((s["lat"], s["lon"]), (t["lat"], t["lon"])) < 0.1
+                for t in stations)]
         except Exception as e:
             notes.append(f"OpenStreetMap unavailable: {str(e)[:60]}")
     hol = c.bank_holidays() if any((s.get("ff_hours") or {}).get("bank_holiday")

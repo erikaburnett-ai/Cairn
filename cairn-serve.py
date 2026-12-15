@@ -226,9 +226,9 @@ class H(BaseHTTPRequestHandler):
                 "a number or the depart time could not be read"
             self.send(400, said + "\n")
             return
-        # gh= used to come from the query string, so any caller could point
-        # this box at any address on the network and read part of the reply.
-        # The routing engine is the operator's choice alone.
+        # The routing engine is the operator's choice alone. Taking gh= from
+        # the query string would let any caller point this box at any address
+        # on the network and read part of the reply.
         o.gh = GH_URL
         try:
             plan = fr.build_plan(o)
@@ -239,8 +239,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/plan":
             self.send(200, json.dumps(fr.plan_json(plan), indent=1), "application/json")
         else:
-            # Rendered in memory. This used to write the page, destination
-            # and all, to a temporary file and read it back.
+            # Rendered in memory rather than through a temporary file.
             self.send(200, fr.render_plan(plan), "text/html; charset=utf-8")
 
     # ---- status

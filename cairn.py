@@ -5,8 +5,10 @@ Answers the question a sat nav doesn't. Routes A to B, works out where you run
 dry, finds the fuel stops that are reachable BEFORE that, and checks whether
 each one is actually open at the time you'd arrive.
 
-Data: OSRM for routing, OpenStreetMap via Overpass for fuel stations and their
-opening hours, Nominatim for place names. All free, no keys.
+Data: the national fuel registers of Britain, France, Spain, Portugal and
+Italy, OpenStreetMap through Overpass wherever no register covers the road,
+live closures from national traffic services, OSRM or GraphHopper for
+routing, Nominatim and postcodes.io for place names. All free, no keys.
 
 Usage:
   python3 cairn.py --from Inverness --to Thurso --tank 55 --mpg 42 --fuel 30
@@ -159,16 +161,12 @@ def download(url, dest, max_time=120, min_bytes=1, compressed=False):
         raise RuntimeError(f"download from {urllib.parse.urlparse(url).netloc} failed")
 
 
-# overpass.osm.ch was in this list and should never have been. It is a Swiss
-# regional instance: it holds Switzerland and nothing else, and it answers a
-# query about Norway with zero results in under a second, no error, no remark.
-# Tested 17 October 2026: 49 fuel stations around Bern, 0 around Trondheim,
-# where the global instances find 38. Any route that fell through to it got a
-# fast, confident, wrong answer that there is no fuel on the road.
-#
-# overpass.private.coffee, overpass.osm.jp, overpass.monicz.dev and
-# overpass.nchc.org.tw were tested the same day and answer this tool's own
-# query with an HTML error page or nothing at all.
+# Only mirrors that hold the whole world belong here. overpass.osm.ch holds
+# Switzerland alone and answers a query about Norway with zero results and
+# no error, which reads as "no fuel on this road". overpass.private.coffee,
+# overpass.osm.jp, overpass.monicz.dev and overpass.nchc.org.tw answered
+# this tool's query with an HTML error page or nothing at all when tested
+# on 17 October 2026.
 #
 # maps.mail.ru runs a working world instance and answered Norway correctly.
 # It is not in this list because using it would send the shape of somebody's
@@ -231,16 +229,16 @@ def overpass(query, tries=2, corroborate_empty=True):
 OSRM_BASE = "https://router.project-osrm.org"   # overridden by --osrm
 GH_BASE = None                                  # set by --gh, routes locally
 
-# A1, M6, A74(M), N154, D920, R0, S1, E40, AP7, SS1. The old pattern allowed
-# A, M and B only, so every road number outside Britain was dropped before
-# the closure matcher ever saw it, and a French or Irish route matched nothing.
+# A1, M6, A74(M), N154, D920, R0, S1, E40, AP7, SS1. Road numbers outside
+# Britain use other letters, and a pattern of A, M and B alone would leave a
+# French or Irish route matching nothing.
 ROAD_RE = r"[A-Z]{1,2}\d{1,4}(?:\(M\))?"
 
 # The island of Ireland. A rectangle around Great Britain cannot avoid it:
 # England's box reaches to 6.5W, which contains Dublin, and Scotland's reaches
-# to 8.7W, which contains all of it. So a Dublin to Belfast run collected
-# English A1 and M1 roadworks, correctly matched on the number and nine
-# hundred miles away. The British providers carry this as an exclusion.
+# to 8.7W, which contains all of it, and a Dublin to Belfast run would
+# collect English A1 and M1 roadworks, matched on the number and hundreds of
+# miles away. The British providers carry this as an exclusion.
 IRELAND = (51.3, 55.45, -10.7, -5.35)
 
 
@@ -314,11 +312,9 @@ def resolve(place, offline=False):
             LEAKED.append(f"postcodes.io  <- {s.upper()}")
             return {"name": s.upper(), "lat": float(r["latitude"]), "lon": float(r["longitude"]),
                     "how": "postcodes.io"}
-        # Anything shaped like a postcode stops here. It used to fall through
-        # to the place-name search, where Nominatim matched the non-existent
-        # G1 1AA to a street in Hanoi and the tool planned 7,700 miles from
-        # Glasgow to Thurso without a word of complaint. One mistyped letter
-        # should never return a confident answer on the wrong continent.
+        # Anything shaped like a postcode stops here rather than falling
+        # through to the place-name search, where Nominatim will match a
+        # mistyped postcode such as G1 1AA to a street on another continent.
         raise SystemExit(
             f"'{s.upper()}' looks like a UK postcode and is not a real one. "
             f"Check it, or give coordinates as lat,lon.")
@@ -341,12 +337,11 @@ def resolve(place, offline=False):
 
 
 def route_graphhopper(a, b, gh_url):
-    """Base routing against a GraphHopper on this machine.
+    """Base routing against a GraphHopper, normally on this machine.
 
-    Without this the only engine was OSRM, so anybody who took the Java
-    route got local rerouting and still sent the journey itself to a public
-    server. The setup script promises journeys never leave the machine, and
-    on the Java path that promise was not kept.
+    With a local GraphHopper and no local OSRM, the journey itself is routed
+    here rather than sent to the public OSRM server, so the Java path of the
+    setup script keeps its promise that journeys stay on the machine.
     """
     url = (f"{gh_url.rstrip('/')}/route?point={a['lat']},{a['lon']}"
            f"&point={b['lat']},{b['lon']}&profile=car&points_encoded=false"
@@ -535,7 +530,7 @@ def fuel_near_route(coords, radius_m=3000, offline=False):
     poly = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in thin(coords, 90))
     # hashlib, because Python randomises str.__hash__ per process and a cache
     # key that changes every run is not a cache. The radius is part of the
-    # key: the --verify pass asks for 2 km and used to be handed the 3 km file.
+    # key, because the --verify pass asks for 2 km and the plan for 3 km.
     digest = hashlib.sha1(f"{radius_m}|{poly}".encode()).hexdigest()[:16]
     cache_key = CACHE / f"fuel_{digest}.json"
     if cache_key.exists() and (time.time() - cache_key.stat().st_mtime) < FUEL_CACHE_DAYS * 86400:
@@ -718,9 +713,9 @@ SEVERITY = [
 
 
 def clip(s, n):
-    """Truncate on a word boundary and say so. A hard slice cut "3rd of
+    """Truncate on a word boundary and say so. A hard slice can cut "3rd of
     August 2026" into "3rd of August 20", which reads as a broken date
-    rather than a shortened one, in the first block of the README."""
+    rather than a shortened one."""
     s = (s or "").strip()
     if len(s) <= n:
         return s
@@ -733,7 +728,7 @@ def _rank(kind):
     "LaneClosed", "lane_closure". Matching on the spaced form alone means
     "laneClosures" misses "lane closure", falls through to "closure", and a
     coned-off lane is reported as a shut motorway. So spaces come out of both
-    sides before comparing. Four countries have been ranked wrong by this."""
+    sides before comparing."""
     k = re.sub(r"[^a-z]", "", (kind or "").lower())
     for word, n in SEVERITY:
         if word.replace(" ", "") in k:
@@ -778,14 +773,20 @@ def _health_record(name, count):
     rec = h.get(name) or {"best": 0, "runs": 0, "last": None}
     warn = None
     if count == 0 and rec["best"] >= 3:
-        warn = (f"{name} returned nothing. It normally gives about {rec['best']}. "
+        warn = (f"{name} returned nothing. It normally gives about {rec['best']:.0f}. "
                 f"Treat 'no incidents' from it as unknown until checked.")
     elif rec["best"] >= 20 and count < rec["best"] * 0.15:
-        warn = (f"{name} returned {count}, far below its usual {rec['best']}. "
+        warn = (f"{name} returned {count}, far below its usual {rec['best']:.0f}. "
                 f"The source may have changed.")
-    # The high-water mark sinks a tenth each run, so one stormy night with
-    # two hundred closures does not make every quiet day look broken.
-    rec["best"] = max(count, int(rec["best"] * 0.9)) if count else rec["best"]
+    # The high-water mark sinks by a tenth a day, so one stormy night with
+    # two hundred closures does not make every quiet week look broken, while
+    # a feed that collapses keeps being reported for a fortnight or more,
+    # however often the server polls it. A count of zero never lowers it.
+    now = time.time()
+    if count:
+        days = max(0.0, now - rec.get("at", now)) / 86400
+        rec["best"] = max(float(count), rec["best"] * 0.9 ** days)
+        rec["at"] = now
     rec["last"] = count
     rec["runs"] = rec.get("runs", 0) + 1
     h[name] = rec
@@ -805,10 +806,9 @@ def provider_health():
 class Found(list):
     """What a provider found, plus what went wrong while looking.
 
-    A provider that makes many requests used to swallow the failed ones and
-    return what was left, so one dead lookup among thirty read as "nothing
-    reported on that road". A provider now raises when nothing at all came
-    back, and attaches a warning here when only some of it did.
+    A provider that makes many requests raises when nothing at all came
+    back, and attaches a warning here when only some of it did, so one dead
+    lookup among thirty does not read as "nothing reported on that road".
     """
     def __init__(self, items=(), warnings=()):
         super().__init__(items)
@@ -818,9 +818,8 @@ class Found(list):
 def run_provider(pr, route_roads=None):
     """Run one registry entry. Returns (items or None, problems).
 
-    The three callers (a route plan, the server's poller, the MCP closure
-    tool) each used to carry their own copy of this, and only some of the
-    copies told the health record about a failure.
+    Shared by the route plan, the server's poller and the MCP closure tool,
+    so every failure reaches the health record whoever asked.
     """
     try:
         found = pr["fn"](route_roads) if pr.get("per_road") else pr["fn"]()
@@ -1105,9 +1104,7 @@ def p_datex2_bulk(name, url, max_age_hours=6, gzipped=True):
     if not (blob.exists() and (time.time() - blob.stat().st_mtime) < max_age_hours * 3600):
         download(url, blob, max_time=300, min_bytes=1000)
 
-    # Streamed from disk. This used to read the whole file and then the whole
-    # decompressed 213 MB into memory, in a function whose docstring says it
-    # avoids holding the feed in memory.
+    # Streamed from disk, because the decompressed feed runs to 213 MB.
     with open(blob, "rb") as fh:
         gz = gzipped or fh.read(2) == b"\x1f\x8b"
     stream = gzip.open(blob, "rb") if gz else open(blob, "rb")
@@ -1517,7 +1514,8 @@ def p_hak():
         own = re.findall(r"\b((?:DC|A|D)\s?\d{1,3})\b", txt.upper())
         # The page's own navigation is list items too: "Prohodnost cesta",
         # "Vremenski uvjeti", "Ostali dogadaji". They carry no road, no date
-        # and no incident word, and 141 of them were being filed as incidents.
+        # and no incident word, so they are skipped rather than filed as
+        # incidents.
         if typ == "incident" and not own and not re.search(r"\d{1,2}[.:]", txt):
             continue
         if scheduled:
@@ -1586,9 +1584,9 @@ def _dk_layer(name, source):
             lon, lat = float(c[0]), float(c[1])
 
         # The Swedish layer has no header and its title is the Danish word
-        # for roadworks, so a closure on the E4 printed as "Vejarbejde i
-        # gang" and told you nothing about where it was. The description
-        # opens with the road and the two places it runs between.
+        # for roadworks, "Vejarbejde i gang", which says nothing about where
+        # it is. The description opens with the road and the two places it
+        # runs between, so that is used instead.
         head = html.unescape(pr.get("header") or "") or desc[:70] or title or typ
         out.append(_norm(source, head[:70], typ, pr.get("direction") or "",
                          desc[:200], (pr.get("beginPeriod") or "")[:16],
@@ -1983,9 +1981,9 @@ def load_fuelfinder(max_age_hours=6):
 # Britain is not the only country that made publishing compulsory. France has
 # run prix-carburants since 2007 under the Code de commerce, and Spain runs
 # its own under Real Decreto-ley 6/2000, both free, both without a key, both
-# carrying opening hours as well as prices. Until tonight this tool fell back
-# to OpenStreetMap the moment it left Britain. That gives a name and a dot on
-# a map. Three times in four it has no opening hours at all.
+# carrying opening hours as well as prices. OpenStreetMap, the fallback
+# elsewhere, gives a name and a dot on a map, and three times in four no
+# opening hours at all.
 #
 # Hours here are a list of windows per day, in minutes past midnight, because
 # a Spanish forecourt shuts for lunch and the one-window model used for
@@ -2021,7 +2019,7 @@ def _hhmm(text):
 
 
 def load_france(max_age_hours=6):
-    """prix-carburants, the French statutory register. 9,799 forecourts.
+    """prix-carburants, the French statutory register, about 9,800 forecourts.
 
     A zipped XML in ISO-8859-1, which Python will not guess, and
     coordinates in hundred-thousandths of a degree rather than degrees.
@@ -2154,7 +2152,7 @@ ES_DAYS = {"L": 0, "M": 1, "X": 2, "J": 3, "V": 4, "S": 5, "D": 6}
 def parse_spanish_hours(text):
     """'L-V: 08:00-14:00 y 16:00-21:00; S: 08:00-14:00' to seven days.
 
-    1,165 distinct strings across 11,429 forecourts and they all follow
+    About 1,165 distinct strings across 11,400 forecourts, and they all follow
     this grammar: semicolon between groups, a day or a day range, then
     either 24H or one or two windows joined by 'y'. Days run L M X J V S D,
     so X is Wednesday and M is Tuesday. Reading M as Wednesday would shift
@@ -2194,7 +2192,7 @@ def parse_spanish_hours(text):
 
 
 def load_spain(max_age_hours=6):
-    """Spain's Ministry register. 11,429 forecourts, prices and hours.
+    """Spain's Ministry register, about 11,400 forecourts, prices and hours.
 
     Decimal commas throughout, in the coordinates as well as the prices.
     """
@@ -2337,8 +2335,8 @@ def uk_division(lat, lon):
     border is the Solway Firth, with Cumbria to the south of it: Silloth,
     Maryport and Workington are English, Annan and Southerness Scottish.
     """
-    # Cornwall sits west of 5.45W too. Without a southern floor, Penzance
-    # was given Northern Irish bank holidays and the NI breakdown number.
+    # Cornwall sits west of 5.45W too, so the box has a southern floor to
+    # keep Penzance out of Northern Ireland.
     if -8.3 < lon < -5.4 and 53.9 < lat < 55.35:
         return "northern-ireland"
     if lon <= -3.75:
@@ -2411,10 +2409,9 @@ def ff_row(st, when, holidays=None):
     forecourt with the tank on the pin, so the holiday row wins when there
     is one and it says something.
     """
-    # Only the British register publishes a separate bank holiday row, and
-    # the gate is the presence of that row, not the name of the source. An
-    # earlier version keyed off the source string and quietly stopped
-    # applying Christmas hours to any station that did not carry the label.
+    # The British register's bank holiday row. The gate is the presence of
+    # that row, not the name of the source, so a station keeps its holiday
+    # hours whatever label it carries.
     if st["ff_hours"].get("bank_holiday") and ff_bank_holiday(st, when, holidays):
         bh = st["ff_hours"].get("bank_holiday") or {}
         if bh.get("all_day") or bh.get("closed") or bh.get("windows") or (bh.get("open") and bh.get("close")):
@@ -2465,11 +2462,9 @@ def _in_window(h, when, from_yesterday=False):
 def ff_open_at(st, when, holidays=None):
     """True, False or None. Uses the statutory per-day hours.
 
-    A window that crosses midnight belongs to the day it opened. Reading
-    only today's row called a Saturday 20:00 to 02:00 forecourt open at one
-    on Saturday morning, which is Friday night and shut, and unknown at one
-    on Sunday morning, which is the Saturday window and open. Both answers
-    were wrong, and the wrong one sends somebody to a locked pump.
+    A window that crosses midnight belongs to the day it opened, so a
+    Saturday 20:00 to 02:00 forecourt is open at one on Sunday morning and
+    shut at one on Saturday morning, unless Friday's row says otherwise.
     """
     if st.get("temp_closed"):
         return False
@@ -2770,13 +2765,9 @@ def render_plan(plan):
     usable = [s for s in scored if s["open"] is True]
     pick = plan.get("pick") or (usable[0] if usable else None)
 
-    # The handout used to print two Scottish phone numbers and "Closures:
-    # Traffic Scotland" on every page, including a run from Dublin to
-    # Belfast or Oslo to Trondheim. A card in a glovebox is only worth
-    # anything if the number on it rings somebody who can come out.
-    # Each nation runs its own line, so the page carries the one for the
-    # roads actually on this route. A Belfast run used to print the Scottish
-    # and English numbers, neither of which covers those roads.
+    # A card in a glovebox is only worth anything if the number on it rings
+    # somebody who covers the road. Each nation runs its own line, so the
+    # page carries the ones for the roads on this route and no others.
     UK_LINES = [
         ("Traffic Scotland",  "Traffic Scotland", "0800 028 1414"),
         ("National Highways", "National Highways", "0300 123 5000"),
@@ -2784,9 +2775,7 @@ def render_plan(plan):
         ("TrafficwatchNI",    "DfI Roads (NI)", "0300 200 7899"),
     ]
     # Which provider was consulted is the wrong test: England's bounding box
-    # reaches 56N and contains Glasgow, so a wholly Scottish run printed the
-    # English number. uk_division draws the real border and is already tested
-    # against Carlisle, Gretna, Berwick and Coldstream.
+    # reaches 56N and contains Glasgow. uk_division draws the real border.
     coords = plan.get("coords") or []
     step = max(1, len(coords) // 200)
     nations = {uk_division(la, lo) for la, lo in coords[::step]
@@ -2914,6 +2903,12 @@ def render_plan(plan):
                        f"{' &middot; ' + esc(i['desc'][:90]) if i['desc'] else ''}</small></li>" for i in hits[:6])
         inc = f"<h2>Live when this was made</h2><ul class='inc'>{rows}</ul>"
 
+    if plan.get("on_reserve"):
+        reach_line = (f"{args.fuel:.0f}% of {args.tank:.0f}{vol}: already on your reserve, "
+                      f"about {plan.get('reach_miles', 0):.0f} miles left in the tank")
+    else:
+        reach_line = f"{args.fuel:.0f}% of {args.tank:.0f}{vol} gives you {range_miles:.0f} miles"
+
     if pick and not plan.get("unverified_hours"):
         plan_box = (f'<div class="big"><div class="t">The plan</div><div class="v">{esc(pick["name"])}'
                     f'</div>mile {pick["along"]:.0f}, about {pick["eta"]:%H:%M}</div>')
@@ -2921,7 +2916,9 @@ def render_plan(plan):
         plan_box = (f'<div class="big" style="border-left-color:#7a6a2a"><div class="t">The plan, '
                     f'hours not published</div><div class="v">{esc(pick["name"])}</div>mile '
                     f'{pick["along"]:.0f}, about {pick["eta"]:%H:%M}. Not confirmed open'
-                    + (', and another stop is in reach after it' if plan.get("later") else '')
+                    + (', and another stop is in reach after it'
+                       if any(s["along"] > pick["along"] and s["open"] is not False
+                              for s in scored) else '')
                     + '. Ring ahead if you can.</div>')
     else:
         plan_box = ('<div class="big" style="border-left-color:#8c2f2f"><div class="t">The plan</div>'
@@ -2971,7 +2968,7 @@ color:#eef2f5;border:0;border-radius:10px;margin-bottom:10px}}
 </style></head><body>
 <h1>{esc(args.origin)} to {esc(args.dest)}</h1>
 <div class="sub">{total_miles:.0f} miles &middot; leave {depart:%a %d %b %H:%M} &middot; arrive about {arrive:%H:%M}{tzline}<br>
-{args.fuel:.0f}% of {args.tank:.0f}{vol} gives you {range_miles:.0f} miles</div>
+{reach_line}</div>
 {plan_box}
 {rr}
 {warn_block}
@@ -3026,7 +3023,8 @@ IT_SNAPSHOT = "https://raw.githubusercontent.com/stexcx/fuelmap-dati/main/snapsh
 
 
 def load_italy(max_age_hours=6):
-    """21,528 forecourts with prices. No hours in the source."""
+    """MIMIT's register through a daily mirror, about 21,500 forecourts with
+    prices. No hours in the source."""
     parsed = CACHE / "fuel_italy.json"
     if parsed.exists() and (time.time() - parsed.stat().st_mtime) < max_age_hours * 3600:
         return json.loads(parsed.read_text())
@@ -3068,9 +3066,9 @@ def load_italy(max_age_hours=6):
             "brand": brand, "lat": lat, "lon": lon, "phone": "",
             "temp_closed": False, "motorway": False, "toilets": None,
             "addr": (r.get("address") or "").strip().title(),
-            # Their own flag for a coordinate they do not trust. 47 of
-            # 21,528. Sending somebody to a pump that is not there is the
-            # one thing worse than sending them nowhere.
+            # Their own flag for a coordinate they do not trust. Sending
+            # somebody to a pump that is not there is the one thing worse
+            # than sending them nowhere.
             "misplaced": bool(r.get("misplaced")),
             "prices": prices, "currency": "EUR", "priced_on": stamp,
             "ff_hours": {d2: _hours() for d2 in FF_DAYS}, "source": "italy",
@@ -3090,7 +3088,7 @@ PT_GRADES = {2101: "B7S", 3201: "E5", 3400: "E5P"}
 
 
 def load_portugal(max_age_hours=6):
-    """DGEG's register. 3,077 forecourts, prices by grade.
+    """DGEG's register, about 3,100 forecourts, prices by grade.
 
     Their list call carries price and position and no hours at all. Hours
     live one call per station deeper, so they are fetched later, for the
@@ -3196,12 +3194,10 @@ def enrich_portugal(rows, workers=8, max_age_days=7, offline=False):
         except OSError:
             pass
 
-    # A blank row is "not published", not "same as weekdays". The register
-    # writes Fechado or Encerrado for a day that is shut, so a blank Sunday
-    # used to borrow the weekday hours and showed forecourts open on days
-    # nobody had said anything about. Each row stands on its own, and the
-    # holiday row is always set, so a blank one reads as unknown on a
-    # holiday instead of falling back to the weekday.
+    # A blank row is "not published", not "same as weekdays": the register
+    # writes Fechado or Encerrado for a day that is shut. Each row stands on
+    # its own, and the holiday row is always set, so a blank one reads as
+    # unknown on a holiday instead of falling back to the weekday.
     for r in rows:
         h = (known.get(str(r.get("pt_id"))) or {}).get("h") or {}
         week = _pt_window(h.get("DiasUteis"))
@@ -3227,9 +3223,10 @@ def _near(stations, coords, corridor_miles=3.0):
 
 
 # Same idea as the closure registry: a box, a loader, and a note saying what
-# the country actually promises. Three countries compel their forecourts to
-# publish hours and prices. Everywhere else still falls back to OpenStreetMap,
-# which knows where the stations are and usually not when they are open.
+# the country actually promises. Britain, France, Spain and Portugal compel
+# their forecourts to publish hours and prices, and Italy prices alone.
+# Anywhere a register does not reach falls back to OpenStreetMap, which
+# knows where the stations are and usually not when they are open.
 FUEL_REGISTERS = [
     {"name": "UK Fuel Finder", "key": "fuelfinder", "box": (49.8, 61.0, -8.7, 2.0),
      "load": load_fuelfinder,
@@ -3520,9 +3517,9 @@ def escape_routes(route, gh_url, samples=10, radius_miles=1.6):
 
 # This machine's clock is whatever room it is sitting in. The question this
 # tool answers is whether a forecourt in Spain will be open when you reach
-# it, and that is a question about Spanish time. Planning a Lisbon run from
-# a machine eight hours from the route checked Portuguese hours against a
-# clock eight hours out and called every shut station open.
+# it, and that is a question about Spanish time. A machine eight hours from
+# the route would check Portuguese hours against a clock eight hours out and
+# call every shut station open.
 #
 # Boxes, in the same shape as the closure registry, because mapping a
 # coordinate to a zone properly needs a shapefile and this does not.
@@ -3533,8 +3530,8 @@ def escape_routes(route, gh_url, samples=10, radius_miles=1.6):
 # holes: ground inside the box that belongs to the neighbour, which then
 # falls through to a later box. Where two countries keep the same clock all
 # year an overlap only mislabels the zone; the holes are for borders where
-# the clocks differ. Border towns on a river, such as Haparanda and Tornio,
-# can still land on the wrong side.
+# the clocks differ. A town right on a border river can still land on the
+# wrong side.
 ZONES = [
     ((36.9, 42.2, -9.6, -6.1), "Europe/Lisbon", []),
     # Belfast lands in the Dublin box and Malmo in the Copenhagen one.
@@ -3559,8 +3556,8 @@ ZONES = [
     ((41.3, 51.1, -5.2, 9.6), "Europe/Paris", []),
     ((46.3, 49.1, 9.5, 17.2), "Europe/Vienna", []),
     ((45.4, 46.9, 13.3, 16.6), "Europe/Ljubljana", []),
-    # Croatia reaches 19.5E and Italy's box stops at 18.6, so Osijek used to
-    # fall off the table and be judged on the laptop's clock.
+    # Croatia reaches 19.5E and Italy's box stops at 18.6, so Osijek needs
+    # a box of its own.
     ((42.3, 46.6, 13.4, 19.5), "Europe/Zagreb", []),
     ((47.2, 55.1, 5.8, 15.1), "Europe/Berlin", []),
     ((54.5, 57.8, 8.0, 15.2), "Europe/Copenhagen", []),
@@ -3818,11 +3815,6 @@ def score_stations(stations, coords, range_miles, depart, total_hours,
         # forecourt's own.
         here_tz = zone_for_station(st, start_tz)
         local_eta = shift_between(eta, start_tz, here_tz)
-        # Any station from a statutory register carries ff_hours. The test
-        # used to be the word "fuelfinder", so the day France and Spain
-        # arrived every one of their 21,000 forecourts would have been read
-        # with the OpenStreetMap parser, against an "hours" field they do
-        # not have, and come back as hours unknown.
         if holidays is None and (st.get("ff_hours") or {}).get("bank_holiday"):
             holidays = bank_holidays(offline=offline)
         is_open, shuts, bh = station_status(st, local_eta, holidays or {})
@@ -3853,6 +3845,11 @@ def build_plan(o):
     per_unit = o.mpg if o.units == "us" else o.mpg / LITRES_PER_GALLON["uk"]
     usable_vol = o.tank * (o.fuel - o.reserve) / 100
     range_miles = usable_vol * per_unit
+    # Already at or below the reserve is when a plan matters most. The stops
+    # are then judged on what is really left in the tank, reserve and all,
+    # instead of on a range below zero that reaches nothing.
+    on_reserve = usable_vol <= 0
+    reach_miles = o.tank * o.fuel / 100 * per_unit if on_reserve else range_miles
 
     plan = {"opts": o, "a": a, "b": b, "roads": r.get("roads", set()),
             "tz": getattr(start_tz, "key", None), "end_tz": getattr(end_tz, "key", None),
@@ -3860,6 +3857,7 @@ def build_plan(o):
             "depart": depart, "arrive": wall_after(depart, total_hours, start_tz),
             "total_miles": total_miles, "total_hours": total_hours,
             "vol": vol, "usable_vol": usable_vol, "range_miles": range_miles,
+            "on_reserve": on_reserve, "reach_miles": reach_miles,
             "makes_it": range_miles >= total_miles,
             "spare": range_miles - total_miles, "notes": notes,
             "hits": [], "incident_error": None, "blocked": False,
@@ -3954,12 +3952,15 @@ def build_plan(o):
     if failed:
         notes.append("Part of the route has no register cover and the OpenStreetMap "
                      f"lookup for it failed, so stops there are missing: {failed[0]}")
-    if not stations:
-        notes.append("No fuel data: no register or OpenStreetMap entry near this route.")
-        return plan
-    plan["source"] = ",".join(used)
+    # Every lookup answered and none found a forecourt near the road. That is
+    # an answer, "nothing in range", not a failed lookup.
+    plan["source"] = ",".join(used) or "osm"
 
-    scored = score_stations(stations, drive, range_miles, depart,
+    if on_reserve:
+        notes.append(f"You are already at or below your {o.reserve:g}% reserve. The stops "
+                     f"below are the ones the fuel left in the tank, about "
+                     f"{reach_miles:.0f} miles, can reach.")
+    scored = score_stations(stations, drive, reach_miles, depart,
                             total_hours, total_miles, start_tz, offline=o.offline)
     scored.sort(key=lambda s: -s["along"])
     plan["scored"] = scored
@@ -3993,9 +3994,14 @@ def build_plan(o):
             else:
                 notes.append("No stop in range has published hours. The times below "
                              "are arrival times, not opening times.")
+    if usable and on_reserve:
+        # On the reserve the nearest stop is the plan, not the furthest.
+        pick = min(usable, key=lambda s: s["along"])
     if usable:
         plan["pick"] = pick
-        plan["later"] = len([s for s in scored if s["along"] > pick["along"]])
+        # Stops further on that cannot be counted on: shut, or no hours.
+        plan["later"] = len([s for s in scored
+                             if s["along"] > pick["along"] and s["open"] is not True])
         # Countries do not all sell the same grade. Britain's register
         # leads on E10, Spain's on E5, and comparing a price against a
         # grade half the forecourts do not stock compares nothing.
@@ -4003,11 +4009,10 @@ def build_plan(o):
                       if sum(1 for s in usable if s.get("prices", {}).get(g)) > 1), None)
         priced = [s for s in usable if s.get("prices", {}).get(grade)] if grade else []
         # The stop this tool picked has to carry a price in the same grade,
-        # or there is nothing to compare. One version defaulted a missing
-        # price to a billion when testing and to zero when subtracting,
-        # and printed a saving of minus 199.9 cents a litre outside Lisbon.
+        # or there is nothing to compare. On the reserve there is no room
+        # to go looking for a cheaper one.
         here = pick.get("prices", {}).get(grade) if grade else None
-        if len(priced) > 1 and here:
+        if len(priced) > 1 and here and not on_reserve:
             best = min(priced, key=lambda s: s["prices"][grade])
             if best is not pick and best["prices"][grade] < here - 2:
                 plan["cheaper"] = (best, here - best["prices"][grade])
@@ -4062,6 +4067,8 @@ def plan_json(plan):
         "depart": plan["depart"].isoformat(timespec="minutes"),
         "arrive": plan["arrive"].isoformat(timespec="minutes"),
         "range_miles": round(plan["range_miles"]), "makes_it": plan["makes_it"],
+        "on_reserve": bool(plan.get("on_reserve")),
+        "reach_miles": round(plan.get("reach_miles", plan["range_miles"])),
         "roads": sorted(plan["roads"]), "source": plan["source"],
         "blocked": plan["blocked"],
         # "no incidents" and "every closure feed failed" must not look alike
@@ -4081,10 +4088,8 @@ def plan_json(plan):
 def finish(o, args, plan, W):
     """The handout and the privacy report.
 
-    These used to sit at the bottom of the printout, after two early returns.
-    So asking for --out plan.html on a journey you had the fuel for wrote no
-    file and said nothing about it, and --privacy reported nothing at all.
-    Every exit runs through here now.
+    Every exit from the printout runs through here, so --out and --privacy
+    work on a journey that needs no fuel stop as well.
     """
     if o.out:
         write_plan(o.out, plan)
@@ -4175,8 +4180,12 @@ def main():
               f"Times above are {tz.split('/')[-1]} time;")
         print("                  opening hours are checked where each station stands.")
     print(f"\n  In the tank     {o.fuel:.0f}% of {o.tank:.0f} {plan['vol']}")
-    print(f"  Usable          {plan['usable_vol']:.1f} {plan['vol']} down to your {o.reserve:.0f}% reserve")
-    print(f"  That's          {plan['range_miles']:.0f} miles at {o.mpg:.0f} mpg ({o.units.upper()})")
+    if plan.get("on_reserve"):
+        print(f"  Usable          none: you are already on your {o.reserve:.0f}% reserve")
+        print(f"  Left in tank    about {plan['reach_miles']:.0f} miles at {o.mpg:.0f} mpg ({o.units.upper()})")
+    else:
+        print(f"  Usable          {plan['usable_vol']:.1f} {plan['vol']} down to your {o.reserve:.0f}% reserve")
+        print(f"  That's          {plan['range_miles']:.0f} miles at {o.mpg:.0f} mpg ({o.units.upper()})")
 
     if plan["incident_error"]:
         print("\n  " + "!" * 68)
@@ -4204,8 +4213,12 @@ def main():
         finish(o, args, plan, W)
         return
 
-    print(f"\n  VERDICT: you reach your reserve {-plan['spare']:.0f} miles before the end.")
-    print(f"  You need fuel by mile {plan['range_miles']:.0f}.")
+    if plan.get("on_reserve"):
+        print("\n  VERDICT: you are already on your reserve. Fuel at the first open stop.")
+        print(f"  The tank runs dry at about mile {plan['reach_miles']:.0f}.")
+    else:
+        print(f"\n  VERDICT: you reach your reserve {-plan['spare']:.0f} miles before the end.")
+        print(f"  You need fuel by mile {plan['range_miles']:.0f}.")
     for n in plan["notes"]:
         print(f"  {n}")
 
@@ -4213,9 +4226,7 @@ def main():
     print("\n" + "-" * 68)
     # "Nothing within range" and "we could not find out" are different
     # sentences and only one of them is safe to print as a fact. The source
-    # is None when every fuel lookup failed, and the old code printed the
-    # confident one either way, two lines under a note saying the lookup
-    # had failed.
+    # is None when every fuel lookup failed.
     if plan["source"] is None:
         print("  FUEL STOPS: NOT KNOWN")
         print("-" * 68)
