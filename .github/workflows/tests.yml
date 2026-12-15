@@ -6,8 +6,11 @@ on:
 
 jobs:
   offline:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which has no Python 3.9 build,
+    # and the README promises 3.9 (the Python a Mac ships with).
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.9", "3.12"]
     steps:
