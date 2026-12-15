@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import cairn as c
 
 PROTOCOL = "2025-06-18"
-NAME, VERSION = "cairn", "0.1.0"
+NAME, VERSION = "cairn", c.__version__
 
 JOURNEY = {
     "type": "object",
@@ -262,9 +262,12 @@ def t_forecourts_near(a):
         if not c._inside(reg["box"], lat, lon):
             continue
         try:
-            rows = c._near(reg["load"](), here, corridor_miles=radius)
+            rows, stale = c.load_register(reg)
+            if stale:
+                notes.append(stale)
+            rows = c._near(rows, here, corridor_miles=radius)
             if rows and reg.get("enrich"):
-                rows = reg["enrich"](rows)
+                rows = reg["enrich"](rows, offline=False)
             stations += rows
         except Exception as e:
             notes.append(f"{reg['name']} unavailable: {str(e)[:60]}")
@@ -273,22 +276,18 @@ def t_forecourts_near(a):
             stations = c.fuel_near_route(here, radius_m=int(radius * 1609))
         except Exception as e:
             notes.append(f"OpenStreetMap unavailable: {str(e)[:60]}")
-    hol = c.bank_holidays()
+    hol = c.bank_holidays() if any((s.get("ff_hours") or {}).get("bank_holiday")
+                                   for s in stations) else {}
     out = []
     for s in stations:
         d = c.haversine_miles((lat, lon), (s["lat"], s["lon"]))
         if d > radius:
             continue
-        if s.get("ff_hours"):
-            is_open, shuts = c.ff_open_at(s, when, hol), c.ff_closes_at(s, when, hol)
-            bh = c.ff_bank_holiday(s, when, hol)
-        else:
-            is_open, shuts = c.parse_hours(s.get("hours"), when), c.closes_at(s.get("hours"), when)
-            bh = None
+        is_open, shuts, bh = c.station_status(s, when, hol)
         out.append({"name": s["name"], "lat": s["lat"], "lon": s["lon"],
                     "miles_away": round(d, 2), "open": is_open, "shuts": shuts,
                     "bank_holiday": bh, "prices": s.get("prices") or {},
-                    "phone": s.get("phone", ""), "toilets": bool(s.get("toilets")),
+                    "phone": s.get("phone", ""), "toilets": s.get("toilets"),
                     "motorway_services": bool(s.get("motorway")),
                     "hours_source": s.get("source", "openstreetmap")})
     out.sort(key=lambda s: s["miles_away"])

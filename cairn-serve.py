@@ -2,7 +2,8 @@
 """Cairn serve: the bit that lives on a box at home.
 
 Runs on a machine you own. Polls the closure feeds on your own wifi, keeps
-the fuel dataset warm in memory, and answers your phone over your own VPN.
+its copies of the fuel registers fresh on disk, and answers your phone over
+your own VPN.
 No cloud, no subscription, nobody in the middle.
 
 Standard library only. No pip install. Python 3.9 or later.
@@ -43,6 +44,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
 import cairn as fr
 
 REGISTERS = None          # set by --registers
+STALE_AFTER_SECONDS = 30 * 60     # closures older than this are marked stale
 
 STATE = {
     "closures": [],
@@ -78,10 +80,10 @@ def poll_closures():
 
 
 def poll_fuel(registers=None):
-    """Keep the statutory fuel registers warm.
+    """Refresh the copy on disk of each statutory fuel register.
 
-    Three of them now, and one being down is not the other two being down,
-    so each is counted on its own and a failure says which country it was.
+    One register being down says nothing about the others, so each is
+    counted on its own and a failure names the country.
     """
     counts, total = {}, 0
     for reg in fr.FUEL_REGISTERS:
@@ -101,8 +103,11 @@ def poll_fuel(registers=None):
 
 
 def poller(closure_mins, fuel_hours):
-    last_fuel = 0
+    """Poll on a timer. main() has just done the first round of both, so
+    this waits before its first."""
+    last_fuel = time.time()
     while True:
+        time.sleep(closure_mins * 60)
         try:
             poll_closures()
             if time.time() - last_fuel > fuel_hours * 3600:
@@ -110,13 +115,12 @@ def poller(closure_mins, fuel_hours):
                 last_fuel = time.time()
         except Exception:
             traceback.print_exc()
-        time.sleep(closure_mins * 60)
 
 
 # ----------------------------------------------------------------- handler
 
 class H(BaseHTTPRequestHandler):
-    server_version = "cairn/0.1"
+    server_version = f"cairn/{fr.__version__}"
 
     def log_message(self, fmt, *a):
         pass  # the default logger is noisy and leaks query strings
@@ -183,7 +187,8 @@ class H(BaseHTTPRequestHandler):
                 pass
         hits.sort(key=lambda c: c["rank"])
 
-        lines = [f"{at:%H:%M} {'(stale)' if at and (datetime.now() - at).total_seconds() > 1800 else ''}".strip()]
+        stale = at and (datetime.now() - at).total_seconds() > STALE_AFTER_SECONDS
+        lines = [f"{at:%H:%M} {'(stale)' if stale else ''}".strip()]
         if err and not hits:
             lines.append(f"! {err[:60]}")
         if not hits:
@@ -216,8 +221,10 @@ class H(BaseHTTPRequestHandler):
                         escapes=max(0, min(int(q.get("escapes", 0)), 20)))
             if o.depart:
                 fr.parse_depart(o.depart, None)
-        except (ValueError, OverflowError):
-            self.send(400, "a number or the depart time could not be read\n")
+        except (ValueError, OverflowError) as e:
+            said = str(e) if " must be " in str(e) else \
+                "a number or the depart time could not be read"
+            self.send(400, said + "\n")
             return
         # gh= used to come from the query string, so any caller could point
         # this box at any address on the network and read part of the reply.
@@ -299,9 +306,11 @@ def main():
     ap.add_argument("--closure-mins", type=float, default=4, help="how often to poll closures")
     ap.add_argument("--fuel-hours", type=float, default=6, help="how often to refresh fuel data")
     ap.add_argument("--registers", default=None,
-                    help="comma-separated fuel registers to keep warm "
-                         "(fuelfinder,france,spain). Default: all of them.")
-    ap.add_argument("--osrm", default=None, help="your local routing server, e.g. http://localhost:8989")
+                    help="comma-separated fuel registers to refresh ("
+                         + ",".join(r["key"] for r in fr.FUEL_REGISTERS)
+                         + "). Default: all of them.")
+    ap.add_argument("--osrm", default=None,
+                    help="your local OSRM server, e.g. http://localhost:5000")
     ap.add_argument("--gh", default=None,
                     help="GraphHopper URL so served plans can reroute, e.g. http://localhost:8989")
     a = ap.parse_args()

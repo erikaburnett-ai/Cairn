@@ -934,9 +934,13 @@ class WhichRegister(unittest.TestCase):
     def test_a_station_from_a_register_is_not_read_with_the_osm_parser(self):
         # The test used to be the string "fuelfinder". The day France
         # arrived, 9,799 forecourts would have come back as hours unknown.
-        src = source()
-        i = src.index("eta = depart + timedelta")
-        self.assertIn('st.get("ff_hours")', src[i:i + 1400])
+        from zoneinfo import ZoneInfo
+        coords = _line(46.0, 1.0, 46.5, 1.0, 100)
+        week = {d: fr._hours(windows=[[420, 1260]]) for d in fr.FF_DAYS}
+        st = {"name": "Relais", "lat": 46.2, "lon": 1.0, "ff_hours": week, "source": "france"}
+        got = fr.score_stations([st], coords, 100, datetime(2026, 12, 15, 9, 0), 1.0,
+                                fr.cumulative_miles(coords)[-1], ZoneInfo("Europe/Paris"))
+        self.assertIs(got[0]["open"], True)
 
 
 
@@ -1127,11 +1131,17 @@ class WhatTimeIsItThere(unittest.TestCase):
         self.assertEqual(fr.shift_between(noon, None, mad).hour, 12)
 
     def test_the_station_is_judged_on_its_own_clock(self):
-        src = source()
-        i = src.index("eta = depart + timedelta")
-        window = src[i:i + 1400]
-        self.assertIn("local_eta", window)
-        self.assertNotIn("ff_open_at(st, eta", window)
+        # Leaving Portugal at 21:00, a Spanish forecourt a few minutes over
+        # the border is reached after 22:00 on its own clock, and it shuts
+        # at 22:00.
+        coords = _line(38.88, -7.20, 38.88, -6.90, 100)
+        week = {d: fr._hours(windows=[[420, 1320]]) for d in fr.FF_DAYS}
+        st = {"name": "Badajoz", "lat": 38.88, "lon": -6.97, "ff_hours": week, "source": "spain"}
+        lisbon = fr.zone_for(38.72, -9.14)
+        got = fr.score_stations([st], coords, 100, datetime(2026, 12, 15, 21, 0), 0.5,
+                                fr.cumulative_miles(coords)[-1], lisbon)
+        self.assertEqual(got[0]["local_eta"].hour, 22)
+        self.assertIs(got[0]["open"], False)
 
 
 
@@ -1361,7 +1371,7 @@ class UserAgentContact(unittest.TestCase):
 
     def test_nothing_set_gives_a_generic_agent_and_a_warning(self):
         got, err = self.ua()
-        self.assertEqual(got, f"cairn/0.1 (+{fr.REPO_URL})")
+        self.assertEqual(got, f"cairn/{fr.__version__} (+{fr.REPO_URL})")
         self.assertIn("WARNING", err)
         self.assertIn("CAIRN_CONTACT", err)
 
@@ -1729,22 +1739,22 @@ class PlanFixtures:
     DIVERSION = _line(55.0, -3.0, 55.1, -3.2, 60) + _line(55.1, -3.2, 55.9, -3.2, 300)[1:] \
         + _line(55.9, -3.2, 56.0, -3.0, 60)[1:]
 
+    STATIONS = [{"name": "On the diversion", "lat": 55.3, "lon": -3.2, "hours": "24/7"}]
+
     def run_plan(self, **opts):
         from unittest import mock
         from contextlib import ExitStack
-        self.calls = {"reroute": 0, "stations_on": None}
+        self.calls = {"reroute": 0, "stations_on": None, "osm": []}
         def reroute(a, b, points, gh, **k):
             self.calls["reroute"] += 1
             return {"miles": fr.cumulative_miles(self.DIVERSION)[-1], "hours": 1.6,
                     "coords": self.DIVERSION, "roads": {"A7"}, "blocked": []}
         def statutory(coords, offline=False):
             self.calls["stations_on"] = coords
-            return [{"name": "On the diversion", "lat": 55.3, "lon": -3.2,
-                     "hours": "24/7"}], ["test"], []
+            return [dict(st) for st in self.STATIONS], ["test"], []
         route = {"miles": fr.cumulative_miles(self.ROUTE)[-1], "hours": 1.2,
                  "coords": self.ROUTE, "roads": {"A1"}, "road_points": {"A1": self.ROUTE}}
-        closure = {"rank": 0, "type": "closure", "title": "A1 shut", "roads": {"A1"},
-                   "lat": 55.5, "lon": -3.0}
+        closure = {**fr._norm("test", "A1 shut", "closure", lat=55.5, lon=-3.0), "rank": 0}
         patches = {
             "resolve": lambda p, off=False: {"name": p, "lat": 55.0 if p == "A" else 56.0,
                                              "lon": -3.0},
@@ -1752,10 +1762,12 @@ class PlanFixtures:
             "providers_for": lambda coords: [],
             "incidents_on_route": lambda *a, **k: ([dict(closure)], None),
             "build_steps_index": lambda r: {"A1": self.ROUTE},
-            "junction_index": lambda c, i: {},
-            "locate_closure": lambda i, idx, c, jn: (55.5, -3.0, "near the middle"),
+            "junction_index": lambda c, i, offline=False: {},
+            "locate_closure": lambda i, idx, c, jn, offline=False: (55.5, -3.0, "near the middle"),
             "reroute_avoiding": reroute,
             "statutory_near_route": statutory,
+            "fuel_near_route": lambda c, radius_m=3000, offline=False:
+                self.calls["osm"].append(c) or [],
         }
         fr.LEAKED.clear()
         with ExitStack() as stack:
@@ -1865,6 +1877,439 @@ class NothingLeavesUnseen(PlanFixtures, unittest.TestCase):
         self.run_plan(gh="https://gh.example.com")
         self.assertEqual(self.calls["reroute"], 1)
         self.assertTrue(any(l.startswith("GraphHopper") for l in fr.LEAKED))
+
+
+# ----------------------------------------------------------------- third round of review
+
+def _ff_csv(rows):
+    """A Fuel Finder file with only the columns the loader reads."""
+    import csv, io
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    cols = ["forecourts.trading_name", "forecourts.location.latitude",
+            "forecourts.location.longitude", "forecourts.location.country"]
+    for d in days:
+        k = f"forecourts.opening_times.usual_days.{d}"
+        cols += [f"{k}.open_time", f"{k}.close_time", f"{k}.is_24_hours"]
+    bh = "forecourts.opening_times.bank_holiday.standard"
+    cols += [f"{bh}.open_time", f"{bh}.close_time", f"{bh}.is_24_hours",
+             "forecourts.amenities.customer_toilets"]
+    out = io.StringIO()
+    w = csv.DictWriter(out, fieldnames=cols)
+    w.writeheader()
+    for r in rows:
+        w.writerow({c: r.get(c, "") for c in cols})
+    return out.getvalue()
+
+
+def _ff_station(name, lat=51.5, lon=-0.1, week=("07:00:00", "22:00:00", "false"),
+                sunday=None, bank=None, country="England"):
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    r = {"forecourts.trading_name": name, "forecourts.location.latitude": str(lat),
+         "forecourts.location.longitude": str(lon), "forecourts.location.country": country}
+    for d in days:
+        o, c, a = sunday if (d == "sunday" and sunday) else week
+        k = f"forecourts.opening_times.usual_days.{d}"
+        r[f"{k}.open_time"], r[f"{k}.close_time"], r[f"{k}.is_24_hours"] = o, c, a
+    o, c, a = bank or week
+    bh = "forecourts.opening_times.bank_holiday.standard"
+    r[f"{bh}.open_time"], r[f"{bh}.close_time"], r[f"{bh}.is_24_hours"] = o, c, a
+    return r
+
+
+class TempCache:
+    """Point the cache at an empty folder for the length of a test."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self._real_cache = fr.CACHE
+        fr.CACHE = Path(self._tmp.name)
+
+    def tearDown(self):
+        fr.CACHE = self._real_cache
+        self._tmp.cleanup()
+
+
+class UkClosedDays(TempCache, unittest.TestCase):
+    """The register writes a day the forecourt stays shut as 00:00 to 00:00
+    without the 24-hour flag. That used to read as open all day."""
+
+    def load(self, *stations):
+        (fr.CACHE / "fuelfinder.csv").write_text(_ff_csv(stations))
+        return {s["name"]: s for s in fr.load_fuelfinder()}
+
+    def test_a_sunday_off_reads_as_shut(self):
+        got = self.load(_ff_station("Sunday off", sunday=("00:00:00", "00:00:00", "false")))
+        st = got["Sunday Off"]
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 13, 12, 0), holidays={}), False)
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 14, 12, 0), holidays={}), True)
+        self.assertIsNone(fr.ff_closes_at(st, datetime(2026, 12, 14, 3, 0), holidays={}))
+
+    def test_twenty_four_hours_is_still_open(self):
+        got = self.load(_ff_station("All day", week=("00:00:00", "23:59:00", "true")))
+        self.assertIs(fr.ff_open_at(got["All Day"], datetime(2026, 12, 13, 3, 0), holidays={}), True)
+
+    def test_a_closed_bank_holiday_reads_as_shut(self):
+        got = self.load(_ff_station("Christmas off", bank=("00:00:00", "00:00:00", "false")))
+        hols = {"england-and-wales": {"2026-12-25": "Christmas Day"}}
+        self.assertIs(fr.ff_open_at(got["Christmas Off"], datetime(2026, 12, 25, 12, 0), hols), False)
+
+    def test_a_week_of_blank_days_is_unknown_not_shut(self):
+        got = self.load(_ff_station("Blank", week=("00:00:00", "00:00:00", "false")))
+        self.assertIsNone(fr.ff_open_at(got["Blank"], datetime(2026, 12, 14, 12, 0), holidays={}))
+
+    def test_equal_times_in_a_bare_row_are_shut(self):
+        row = {"open": "00:00", "close": "00:00", "all_day": False}
+        self.assertIs(fr._in_window(row, datetime(2026, 12, 14, 12, 0)), False)
+
+
+class GapsBetweenRegisters(PlanFixtures, unittest.TestCase):
+    """Each register stops at its border. OpenStreetMap was only asked when
+    no register had anything, so a drive from Belfast into Donegal had no
+    stops once it crossed into the Republic."""
+
+    def test_a_stretch_with_no_register_forecourt_is_filled(self):
+        coords = _line(54.6, -5.9, 55.1, -7.9, 300)
+        ni = [{"lat": 54.6, "lon": -5.9}]
+        runs = fr.uncovered_stretches(ni, coords)
+        self.assertEqual(len(runs), 1)
+        self.assertLess(fr.haversine_miles(runs[0][-1], coords[-1]), 1)
+        self.assertGreater(fr.haversine_miles(runs[0][0], coords[0]), 8)
+
+    def test_full_cover_asks_nothing(self):
+        coords = _line(55.0, -3.0, 55.2, -3.0, 50)
+        self.assertEqual(fr.uncovered_stretches([{"lat": 55.1, "lon": -3.0}], coords), [])
+
+    def test_no_stations_means_the_whole_route(self):
+        coords = _line(55.0, -3.0, 55.2, -3.0, 50)
+        self.assertEqual(fr.uncovered_stretches([], coords), [coords])
+
+    def test_the_plan_asks_openstreetmap_for_the_gap(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        self.assertTrue(self.calls["osm"], "the stretch north of the one stop went unasked")
+        self.assertNotIn("osm", plan["source"], "OpenStreetMap found nothing, so no credit")
+
+
+class OfflineMeansOffline(TempCache, unittest.TestCase):
+    """--offline still sent the route to Overpass for junction numbers, a
+    place name to Nominatim when pinning a closure, and fetched GOV.UK's
+    bank holidays."""
+
+    def setUp(self):
+        super().setUp()
+        fr.LEAKED.clear()
+        self.real_overpass, self.real_get = fr.overpass, fr.get
+        self.asked = []
+        fr.overpass = lambda q, **k: self.asked.append(q) or {"elements": []}
+        fr.get = lambda url, **k: self.asked.append(url) or {}
+
+    def tearDown(self):
+        fr.overpass, fr.get = self.real_overpass, self.real_get
+        fr.LEAKED.clear()
+        super().tearDown()
+
+    def test_junction_numbers_are_not_asked_for(self):
+        route = _line(52.0, -1.5, 53.0, -1.5, 100)
+        self.assertEqual(fr.junction_index(route, {"M1": route}, offline=True), {})
+        self.assertEqual(self.asked, [])
+        fr.junction_index(route, {"M1": route})
+        self.assertEqual(len(self.asked), 1)
+        self.assertTrue(any(l.startswith("Overpass") for l in fr.LEAKED))
+
+    def test_a_closure_is_not_geocoded(self):
+        route = _line(52.0, -1.5, 53.0, -1.5, 100)
+        inc = {"title": "A46 closed at Widmerpool", "roads": {"A46"}}
+        self.assertIsNone(fr.locate_closure(inc, {"A46": route}, route, {}, offline=True))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(fr.LEAKED, [])
+
+    def test_bank_holidays_are_not_fetched_and_christmas_still_counts(self):
+        got = fr.bank_holidays(offline=True)
+        self.assertEqual(self.asked, [])
+        year = date.today().year
+        for div in ("england-and-wales", "scotland", "northern-ireland"):
+            self.assertEqual(got[div][f"{year}-12-25"], "Christmas Day")
+        self.assertIn(f"{year}-01-02", got["scotland"])
+        self.assertNotIn(f"{year}-01-02", got["england-and-wales"])
+        self.assertEqual(fr.easter(2027), date(2027, 3, 28))
+        self.assertIn("2027-03-26", fr.uk_fixed_holidays(date(2026, 12, 15))["scotland"])
+
+
+class HolidaysOncePerPlan(unittest.TestCase):
+    """bank_holidays() ran for every British forecourt, wrote itself into the
+    plan, and a Madrid forecourt asked through the MCP tool was given
+    Christmas Day hours from the British list."""
+
+    def test_read_once_and_only_for_british_rows(self):
+        from zoneinfo import ZoneInfo
+        calls = []
+        real = fr.bank_holidays
+        fr.bank_holidays = lambda **k: calls.append(k) or {"england-and-wales": {}}
+        coords = _line(52.0, -1.5, 52.5, -1.5, 100)
+        uk = {d: {"open": "", "close": "", "all_day": True} for d in fr.FF_DAYS}
+        uk["bank_holiday"] = {"open": "", "close": "", "all_day": False, "closed": True}
+        stations = [{"name": f"S{i}", "lat": 52.05 + i * 0.05, "lon": -1.5,
+                     "ff_hours": dict(uk), "source": "fuelfinder"} for i in range(6)]
+        try:
+            fr.score_stations(stations, coords, 100, datetime(2026, 12, 15, 9, 0), 1.0,
+                              fr.cumulative_miles(coords)[-1], ZoneInfo("Europe/London"),
+                              offline=True)
+        finally:
+            fr.bank_holidays = real
+        self.assertEqual(calls, [{"offline": True}])
+
+    def test_a_spanish_forecourt_keeps_its_own_hours_on_christmas_day(self):
+        week = {d: fr._hours(windows=[[420, 1320]]) for d in fr.FF_DAYS}
+        st = {"name": "Madrid", "lat": 40.4, "lon": -3.7, "ff_hours": week, "source": "spain"}
+        hols = {"england-and-wales": {"2026-12-25": "Christmas Day"}}
+        is_open, shuts, bh = fr.station_status(st, datetime(2026, 12, 25, 12, 0), hols)
+        self.assertIsNone(bh)
+        self.assertIs(is_open, True)
+
+
+class WhichNation(unittest.TestCase):
+    """The border line, carried west past Gretna, put the Cumbrian coast in
+    Scotland and gave Workington St Andrew's Day."""
+
+    def test_cumbria_is_english_and_galloway_scottish(self):
+        for place, lat, lon in [("Workington", 54.64, -3.55), ("Maryport", 54.71, -3.49),
+                                ("Silloth", 54.87, -3.39), ("Whitehaven", 54.55, -3.59),
+                                ("Bowness-on-Solway", 54.95, -3.21), ("Carlisle", 54.89, -2.93),
+                                ("Berwick", 55.77, -2.0)]:
+            self.assertEqual(fr.uk_division(lat, lon), "england-and-wales", place)
+        for place, lat, lon in [("Annan", 54.99, -3.26), ("Southerness", 54.87, -3.6),
+                                ("Stranraer", 54.9, -5.02), ("Drummore", 54.69, -4.9),
+                                ("Gretna", 54.99, -3.07), ("Coldstream", 55.65, -2.25)]:
+            self.assertEqual(fr.uk_division(lat, lon), "scotland", place)
+
+    def test_the_registers_country_wins(self):
+        st = {"lat": 54.64, "lon": -3.55, "uk_division": "scotland", "ff_hours": {}}
+        hols = {"scotland": {"2026-11-30": "St Andrew's Day"}}
+        self.assertEqual(fr.ff_bank_holiday(st, datetime(2026, 11, 30, 9, 0), hols),
+                         "St Andrew's Day")
+
+
+class OldCopyBeatsNothing(TempCache, unittest.TestCase):
+    """France, Spain, Italy and Portugal threw away their last good copy the
+    moment a download failed, so one bad night left a whole country with no
+    forecourts at all."""
+
+    def test_a_failed_download_falls_back_and_says_how_old(self):
+        import os
+        old = fr.CACHE / "fuel_france.json"
+        old.write_text(json.dumps([{"name": "Old", "lat": 48.0, "lon": 2.0}]))
+        then = time.time() - 30 * 3600
+        os.utime(old, (then, then))
+        def broken():
+            raise RuntimeError("download from donnees.roulez-eco.fr failed")
+        reg = {"name": "prix-carburants", "key": "france", "load": broken}
+        rows, note = fr.load_register(reg)
+        self.assertEqual(rows[0]["name"], "Old")
+        self.assertIn("30 hours", note)
+
+    def test_with_no_copy_it_still_fails(self):
+        def broken():
+            raise RuntimeError("down")
+        with self.assertRaises(RuntimeError):
+            fr.load_register({"name": "x", "key": "spain", "load": broken})
+
+    def test_a_fresh_copy_says_nothing(self):
+        rows, note = fr.load_register({"name": "x", "key": "italy", "load": lambda: [1]})
+        self.assertEqual((rows, note), ([1], None))
+
+
+FR_XML = """<?xml version="1.0" encoding="ISO-8859-1"?>
+<pdv_liste>
+ <pdv id="1" latitude="4800000" longitude="200000" cp="75000" pop="R">
+  <adresse>1 rue A</adresse><ville>OPEN</ville>
+  <prix nom="Gazole" valeur="1.799"/><prix nom="E10" valeur="1.749"/>
+  <rupture nom="E10" debut="2026-12-10T08:00:00" fin=""/>
+ </pdv>
+ <pdv id="2" latitude="4810000" longitude="200000" cp="75000" pop="R">
+  <adresse>2 rue B</adresse><ville>WORKS</ville>
+  <prix nom="Gazole" valeur="1.799"/>
+  <fermeture type="T" debut="2026-12-14T00:00:00" fin="2026-12-20T00:00:00"/>
+ </pdv>
+ <pdv id="3" latitude="4820000" longitude="200000" cp="75000" pop="R">
+  <adresse>3 rue C</adresse><ville>GONE</ville>
+  <prix nom="Gazole" valeur="1.799"/>
+  <fermeture type="D" debut="2026-11-01T00:00:00" fin=""/>
+ </pdv>
+ <pdv id="4" latitude="4830000" longitude="200000" cp="75000" pop="R">
+  <adresse>4 rue D</adresse><ville>DRY</ville>
+  <prix nom="Gazole" valeur="1.799"/>
+  <rupture nom="Gazole" debut="2026-12-14T00:00:00" fin=""/>
+ </pdv>
+ <pdv id="5" latitude="4840000" longitude="200000" cp="75000" pop="R">
+  <adresse>5 rue E</adresse><ville>REOPENED</ville>
+  <prix nom="Gazole" valeur="1.799"/>
+  <fermeture type="T" debut="2026-12-01T00:00:00" fin="2026-12-05T00:00:00"/>
+ </pdv>
+</pdv_liste>"""
+
+
+class FrenchClosures(unittest.TestCase):
+    """The French register says when a forecourt is shut for works, closed
+    for good, or out of a fuel. All three were ignored."""
+
+    def setUp(self):
+        rows = fr.parse_france(FR_XML, datetime(2026, 12, 15, 12, 0))
+        self.by = {r["name"].split(",")[0]: r for r in rows}
+
+    def test_closed_for_good_is_left_out(self):
+        self.assertNotIn("Gone", self.by)
+
+    def test_closed_for_works_is_shut(self):
+        self.assertTrue(self.by["Works"]["temp_closed"])
+        self.assertFalse(self.by["Reopened"]["temp_closed"])
+        self.assertIs(fr.ff_open_at(self.by["Works"], datetime(2026, 12, 15, 12, 0), {}), False)
+
+    def test_a_sold_out_fuel_loses_its_price(self):
+        self.assertNotIn("E10", self.by["Open"]["prices"])
+        self.assertIn("B7S", self.by["Open"]["prices"])
+        self.assertFalse(self.by["Open"]["temp_closed"])
+
+    def test_every_fuel_sold_out_is_shut(self):
+        self.assertTrue(self.by["Dry"]["temp_closed"])
+
+
+class ZonesAtTheBorders(unittest.TestCase):
+    """The London box held Calais, the Helsinki box Lulea and Haparanda, the
+    Stockholm box Riga and Klaipeda, the Paris box Jersey, and Poland,
+    Czechia, Hungary, Greece, the Baltic states, Slovakia, Romania and
+    Bulgaria had no zone at all. Judged by the clock, winter and summer."""
+
+    PLACES = [("Calais", 50.95, 1.86, "Europe/Paris"), ("Dieppe", 49.92, 1.08, "Europe/Paris"),
+              ("Dover", 51.13, 1.31, "Europe/London"), ("St Helier", 49.19, -2.11, "Europe/London"),
+              ("Cherbourg", 49.64, -1.62, "Europe/Paris"), ("Lulea", 65.58, 22.15, "Europe/Stockholm"),
+              ("Haparanda", 65.83, 24.13, "Europe/Stockholm"), ("Kemi", 65.74, 24.56, "Europe/Helsinki"),
+              ("Mariehamn", 60.1, 19.94, "Europe/Helsinki"), ("Riga", 56.95, 24.1, "Europe/Riga"),
+              ("Klaipeda", 55.71, 21.13, "Europe/Vilnius"), ("Tallinn", 59.44, 24.75, "Europe/Tallinn"),
+              ("Kaliningrad", 54.71, 20.51, "Europe/Kaliningrad"),
+              ("Warsaw", 52.23, 21.01, "Europe/Warsaw"), ("Suwalki", 54.1, 22.93, "Europe/Warsaw"),
+              ("Lviv", 49.84, 24.03, "Europe/Kiev"), ("Hrodna", 53.68, 23.83, "Europe/Minsk"),
+              ("Prague", 50.08, 14.44, "Europe/Prague"), ("Kosice", 48.72, 21.26, "Europe/Bratislava"),
+              ("Budapest", 47.5, 19.04, "Europe/Budapest"), ("Debrecen", 47.53, 21.63, "Europe/Budapest"),
+              ("Oradea", 47.06, 21.93, "Europe/Bucharest"), ("Timisoara", 45.75, 21.23, "Europe/Bucharest"),
+              ("Vrsac", 45.12, 21.3, "Europe/Belgrade"), ("Sofia", 42.7, 23.32, "Europe/Sofia"),
+              ("Pirot", 43.15, 22.59, "Europe/Belgrade"), ("Skopje", 42.0, 21.43, "Europe/Skopje"),
+              ("Thessaloniki", 40.64, 22.94, "Europe/Athens"), ("Corfu", 39.62, 19.92, "Europe/Athens"),
+              ("Tirana", 41.33, 19.82, "Europe/Tirane"), ("Edirne", 41.68, 26.56, "Europe/Istanbul"),
+              ("Rhodes", 36.43, 28.22, "Europe/Athens"), ("Nicosia", 35.17, 33.36, "Europe/Nicosia"),
+              ("Creeslough", 55.12, -7.91, "Europe/Dublin"), ("Thurso", 58.59, -3.52, "Europe/London")]
+
+    def test_every_place_gets_its_own_clock(self):
+        from zoneinfo import ZoneInfo
+        for name, lat, lon, want in self.PLACES:
+            got = fr.zone_for(lat, lon)
+            self.assertIsNotNone(got, name)
+            for month in (1, 7):
+                at = datetime(2026, month, 15, 12)
+                self.assertEqual(at.replace(tzinfo=got).utcoffset(),
+                                 at.replace(tzinfo=ZoneInfo(want)).utcoffset(), name)
+
+
+class WhenNothingPublishesHours(PlanFixtures, unittest.TestCase):
+    """With no stop confirmed open the plan took the furthest unknown one,
+    at the very edge of the range, leaving nothing after it if it was shut.
+    The handout then said "fuel before you leave" while the screen named
+    a stop."""
+
+    STATIONS = [{"name": f"Mile {m}", "lat": 55.0 + m / 69.0, "lon": -3.2, "hours": None}
+                for m in (15, 30, 50)]
+
+    def test_the_pick_leaves_another_stop_in_reach(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        self.assertTrue(plan["unverified_hours"])
+        self.assertEqual(plan["pick"]["name"], "Mile 15")
+        page = fr.render_plan(plan)
+        self.assertIn("Mile 15", page)
+        self.assertIn("hours not published", page)
+        self.assertNotIn("Fuel before you leave", page)
+
+
+class SmallerBugs(TempCache, unittest.TestCase):
+
+    def test_a_road_with_m_in_brackets_is_read_whole(self):
+        inc = fr._norm("x", "A1(M) J5 closed northbound", "closure")
+        self.assertEqual(inc["roads"], {"A1(M)"})
+        self.assertEqual(fr._norm("x", "A1(M)", "closure")["roads"], {"A1(M)"})
+
+    def test_a_partial_overpass_answer_is_a_failure(self):
+        real = fr.get
+        fr.get = lambda url, **k: {"elements": [{"lat": 57.0, "lon": -4.0}],
+                                   "remark": "runtime error: Query timed out"}
+        try:
+            with self.assertRaises(RuntimeError):
+                fr.overpass("q", tries=1)
+        finally:
+            fr.get = real
+
+    def test_the_clock_change_moves_the_arrival(self):
+        from zoneinfo import ZoneInfo
+        london = ZoneInfo("Europe/London")
+        # The clocks go back at 02:00 on 25 October 2026.
+        self.assertEqual(fr.wall_after(datetime(2026, 10, 25, 0, 30), 3, london),
+                         datetime(2026, 10, 25, 2, 30))
+        self.assertEqual(fr.wall_after(datetime(2026, 12, 15, 9, 0), 3, london),
+                         datetime(2026, 12, 15, 12, 0))
+        self.assertEqual(fr.wall_after(datetime(2026, 12, 15, 9, 0), 3, None),
+                         datetime(2026, 12, 15, 12, 0))
+
+    def test_a_local_graphhopper_routes_even_with_a_local_osrm(self):
+        real = (fr.GH_BASE, fr.OSRM_BASE, fr.route_graphhopper, fr.get)
+        used = []
+        fr.GH_BASE, fr.OSRM_BASE = "http://localhost:8989", "http://localhost:5000"
+        fr.route_graphhopper = lambda a, b, base: used.append(base) or {
+            "miles": 1, "hours": 1, "coords": [], "roads": set()}
+        fr.get = lambda url, **k: used.append(url) or {}
+        try:
+            fr.route({"lat": 1.0, "lon": 1.0}, {"lat": 2.0, "lon": 2.0})
+        finally:
+            fr.GH_BASE, fr.OSRM_BASE, fr.route_graphhopper, fr.get = real
+        self.assertEqual(used, ["http://localhost:8989"])
+
+    def test_nonsense_numbers_are_refused(self):
+        for bad in ({"mpg": 420}, {"tank": 0}, {"fuel": 120}, {"reserve": -5}, {"units": "metric"}):
+            with self.assertRaises(ValueError):
+                fr.Opts("A", "B", **bad)
+        fr.Opts("A", "B", fuel=8, reserve=10)      # running on the reserve is allowed
+
+    def test_one_stormy_night_does_not_set_normal_for_ever(self):
+        real = fr.HEALTH
+        fr.HEALTH = fr.CACHE / "health.json"
+        try:
+            fr._health_record("Feed", 200)
+            for _ in range(25):
+                fr._health_record("Feed", 25)
+            self.assertIsNone(fr._health_record("Feed", 25))
+            self.assertIsNotNone(fr._health_record("Feed", 0))
+        finally:
+            fr.HEALTH = real
+
+    def test_a_busy_server_is_retried_not_read(self):
+        from unittest import mock
+        answers = iter(['{"error": "rate limited"}\n429', '{"ok": true}\n200'])
+        fake = lambda *a, **k: mock.Mock(stdout=next(answers), stderr="")
+        with mock.patch.object(fr.subprocess, "run", fake), mock.patch.object(fr.time, "sleep"):
+            self.assertEqual(fr.get("https://example.com/x", tries=2), {"ok": True})
+
+    def test_a_4xx_explanation_is_still_read(self):
+        from unittest import mock
+        fake = lambda *a, **k: mock.Mock(stdout='{"code": "NoRoute"}\n400', stderr="")
+        with mock.patch.object(fr.subprocess, "run", fake):
+            self.assertEqual(fr.get("https://example.com/x", tries=1), {"code": "NoRoute"})
+
+    def test_an_unknown_toilet_is_unknown(self):
+        (fr.CACHE / "fuelfinder.csv").write_text(_ff_csv([_ff_station("Blank toilets")]))
+        self.assertIsNone(fr.load_fuelfinder()[0]["toilets"])
+
+    def test_the_credit_names_every_source_used(self):
+        plan = {"source": "fuelfinder,osm"}
+        credit = " ".join(fr.FUEL_CREDIT[k] for k in plan["source"].split(","))
+        self.assertIn("Open Government Licence", credit)
+        self.assertIn("OpenStreetMap", credit)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
