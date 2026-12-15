@@ -3074,17 +3074,19 @@ def enrich_portugal(rows, workers=8, max_age_days=7, offline=False):
         except OSError:
             pass
 
+    # A blank row is "not published", not "same as weekdays". The register
+    # writes Fechado or Encerrado for a day that is shut, so a blank Sunday
+    # used to borrow the weekday hours and showed forecourts open on days
+    # nobody had said anything about. Each row stands on its own, and the
+    # holiday row is always set, so a blank one reads as unknown on a
+    # holiday instead of falling back to the weekday.
     for r in rows:
         h = (known.get(str(r.get("pt_id"))) or {}).get("h") or {}
         week = _pt_window(h.get("DiasUteis"))
-        sat = _pt_window(h.get("Sabado")) or week
-        sun = _pt_window(h.get("Domingo")) or week
-        hol = _pt_window(h.get("Feriado"))
         r["ff_hours"] = {d: (week or _hours()) for d in FF_DAYS[:5]}
-        r["ff_hours"]["saturday"] = sat or _hours()
-        r["ff_hours"]["sunday"] = sun or _hours()
-        if hol:
-            r["pt_holiday_hours"] = hol
+        r["ff_hours"]["saturday"] = _pt_window(h.get("Sabado")) or _hours()
+        r["ff_hours"]["sunday"] = _pt_window(h.get("Domingo")) or _hours()
+        r["pt_holiday_hours"] = _pt_window(h.get("Feriado")) or _hours()
     return rows
 
 

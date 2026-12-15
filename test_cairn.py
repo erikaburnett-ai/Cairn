@@ -997,10 +997,42 @@ class PortugueseHolidays(unittest.TestCase):
         self.assertIs(fr.ff_open_at(st, datetime(2026, 4, 25, 10, 0)), False)
         self.assertIs(fr.ff_open_at(st, datetime(2026, 4, 24, 10, 0)), True)
 
-    def test_a_station_with_no_holiday_row_keeps_its_weekday(self):
-        st = {"source": "portugal",
-              "ff_hours": {d: fr._hours(windows=[[480, 1200]]) for d in fr.FF_DAYS}}
-        self.assertIs(fr.ff_open_at(st, datetime(2026, 4, 25, 10, 0)), True)
+    def enriched(self, rows):
+        """enrich_portugal over one station whose register answer is given."""
+        import tempfile
+        real_cache, real_text = fr.CACHE, fr.get_text
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.get_text = lambda url, **k: json.dumps({"resultado": {"HorarioPosto": rows}})
+            try:
+                return fr.enrich_portugal([{"pt_id": 93666, "source": "portugal",
+                                            "lat": 38.65, "lon": -8.22}])[0]
+            finally:
+                fr.CACHE, fr.get_text = real_cache, real_text
+                fr.LEAKED.clear()
+
+    def test_a_blank_weekend_day_is_unknown_not_a_weekday(self):
+        st = self.enriched({"DiasUteis": "09:00-18:00", "Sabado": "", "Domingo": None})
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 14, 10, 0)), True)    # Monday
+        self.assertIsNone(fr.ff_open_at(st, datetime(2026, 12, 12, 10, 0)))      # Saturday
+        self.assertIsNone(fr.ff_open_at(st, datetime(2026, 12, 13, 10, 0)))      # Sunday
+
+    def test_a_weekend_day_marked_shut_is_shut(self):
+        st = self.enriched({"DiasUteis": "09:00-18:00", "Sabado": "08:00-13:00",
+                            "Domingo": "Fechado"})
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 12, 10, 0)), True)
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 12, 14, 0)), False)
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 13, 10, 0)), False)
+
+    def test_a_blank_holiday_row_is_unknown_on_christmas(self):
+        st = self.enriched({"DiasUteis": "09:00-18:00", "Sabado": "09:00-18:00",
+                            "Domingo": "09:00-18:00"})
+        self.assertIsNone(fr.ff_open_at(st, datetime(2026, 12, 25, 10, 0)))
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 24, 10, 0)), True)
+
+    def test_a_published_holiday_row_is_used(self):
+        st = self.enriched({"DiasUteis": "09:00-18:00", "Feriado": "Aberto 24 horas"})
+        self.assertIs(fr.ff_open_at(st, datetime(2026, 12, 25, 3, 0)), True)
 
 
 
