@@ -1654,6 +1654,16 @@ class OsmLaterRuleTakesTheWholeDay(unittest.TestCase):
     def test_one_rule_for_every_day_still_runs_past_midnight(self):
         self.assertIs(fr.parse_hours("Mo-Su 22:00-02:00", datetime(2026, 12, 13, 1, 0)), True)
 
+    def test_weekday_and_weekend_rules_meet_at_midnight(self):
+        spec = "Mo-Fr 06:00-01:00; Sa,Su 08:00-01:00"
+        # Friday's window ends at midnight, because Saturday has a rule of its own
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 12, 0, 30)), False)
+        # Saturday's runs on into Sunday, because one rule covers both days
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 0, 30)), True)
+        self.assertEqual(fr.closes_at(spec, datetime(2026, 12, 13, 0, 30)), "01:00")
+        # and Sunday's runs on into Monday, because the weekend rule comes later
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 14, 0, 30)), True)
+
     def test_an_earlier_rule_does_not_end_it(self):
         spec = "Su 16:00-23:00; Sa 16:00-03:00"
         self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 1, 0)), True)
