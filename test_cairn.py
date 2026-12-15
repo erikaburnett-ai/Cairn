@@ -1614,5 +1614,215 @@ class LiveProviders(unittest.TestCase):
             self.assertIn(k, s)
 
 
+
+class OsmCommaRulesAdd(unittest.TestCase):
+    """A ', ' before more days adds to a rule. Read as one rule, the
+    Wednesday window opened every weekday, and Sunday's window replaced
+    Saturday's closing time."""
+
+    def test_an_extra_window_for_one_day_stays_on_that_day(self):
+        spec = "Mo-Sa 09:00-12:00, We 15:00-18:00"
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 14, 16, 0)), False)
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 16, 16, 0)), True)
+        self.assertEqual(fr.closes_at(spec, datetime(2026, 12, 16, 16, 0)), "18:00")
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 16, 10, 0)), True)
+
+    def test_each_day_keeps_its_own_closing_time(self):
+        spec = "Sa 16:00-03:00, Su 16:00-23:00"
+        self.assertEqual(fr.closes_at(spec, datetime(2026, 12, 12, 20, 0)), "03:00")
+        self.assertEqual(fr.closes_at(spec, datetime(2026, 12, 13, 20, 0)), "23:00")
+
+    def test_an_additive_rule_keeps_last_nights_window(self):
+        spec = "Sa 16:00-03:00, Su 16:00-23:00"
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 1, 0)), True)
+        self.assertEqual(fr.closes_at(spec, datetime(2026, 12, 13, 1, 0)), "03:00")
+
+    def test_a_list_it_cannot_split_stays_unknown(self):
+        self.assertIsNone(fr.parse_hours("Mo off, Tu 09:00-10:00", datetime(2026, 12, 15, 9, 30)))
+
+
+class OsmLaterRuleTakesTheWholeDay(unittest.TestCase):
+    """The OSM specification's own example: "Sa 16:00-03:00; Su 16:00-23:00"
+    is shut early on Sunday, because the Sunday rule replaces all of Sunday."""
+
+    def test_a_later_sunday_rule_ends_saturdays_window_at_midnight(self):
+        spec = "Sa 16:00-03:00; Su 16:00-23:00"
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 1, 0)), False)
+        self.assertIsNone(fr.closes_at(spec, datetime(2026, 12, 13, 1, 0)))
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 17, 0)), True)
+
+    def test_one_rule_for_every_day_still_runs_past_midnight(self):
+        self.assertIs(fr.parse_hours("Mo-Su 22:00-02:00", datetime(2026, 12, 13, 1, 0)), True)
+
+    def test_an_earlier_rule_does_not_end_it(self):
+        spec = "Su 16:00-23:00; Sa 16:00-03:00"
+        self.assertIs(fr.parse_hours(spec, datetime(2026, 12, 13, 1, 0)), True)
+
+
+def _line(lat0, lon0, lat1, lon1, n=200):
+    return [(lat0 + (lat1 - lat0) * k / n, lon0 + (lon1 - lon0) * k / n) for k in range(n + 1)]
+
+
+class ReachCountsTheSideRoad(unittest.TestCase):
+    """A forecourt down a side road has to be driven to. Reach used to count
+    only the miles along the route."""
+
+    def test_the_miles_off_the_route_count_against_the_range(self):
+        from zoneinfo import ZoneInfo
+        coords = _line(55.0, -3.0, 56.0, -3.0, 400)        # about 69 miles north
+        cum = fr.cumulative_miles(coords)
+        at = lambda m: coords[min(range(len(cum)), key=lambda k: abs(cum[k] - m))]
+        near = {"name": "Near", "lat": at(48)[0], "lon": -3.0, "hours": "24/7", "off_route": 0.3}
+        far = {"name": "Far", "lat": at(48)[0], "lon": -3.0, "hours": "24/7", "off_route": 4.0}
+        got = fr.score_stations([near, far], coords, 50.0, datetime(2026, 12, 15, 9, 0),
+                                1.5, cum[-1], ZoneInfo("Europe/London"))
+        self.assertEqual([s["name"] for s in got], ["Near"])
+
+
+class PlanFixtures:
+    """build_plan with every network call replaced. The route runs straight
+    north for about 69 miles; the diversion swings 8 miles west."""
+
+    ROUTE = _line(55.0, -3.0, 56.0, -3.0, 400)
+    DIVERSION = _line(55.0, -3.0, 55.1, -3.2, 60) + _line(55.1, -3.2, 55.9, -3.2, 300)[1:] \
+        + _line(55.9, -3.2, 56.0, -3.0, 60)[1:]
+
+    def run_plan(self, **opts):
+        from unittest import mock
+        from contextlib import ExitStack
+        self.calls = {"reroute": 0, "stations_on": None}
+        def reroute(a, b, points, gh, **k):
+            self.calls["reroute"] += 1
+            return {"miles": fr.cumulative_miles(self.DIVERSION)[-1], "hours": 1.6,
+                    "coords": self.DIVERSION, "roads": {"A7"}, "blocked": []}
+        def statutory(coords, offline=False):
+            self.calls["stations_on"] = coords
+            return [{"name": "On the diversion", "lat": 55.3, "lon": -3.2,
+                     "hours": "24/7"}], ["test"], []
+        route = {"miles": fr.cumulative_miles(self.ROUTE)[-1], "hours": 1.2,
+                 "coords": self.ROUTE, "roads": {"A1"}, "road_points": {"A1": self.ROUTE}}
+        closure = {"rank": 0, "type": "closure", "title": "A1 shut", "roads": {"A1"},
+                   "lat": 55.5, "lon": -3.0}
+        patches = {
+            "resolve": lambda p, off=False: {"name": p, "lat": 55.0 if p == "A" else 56.0,
+                                             "lon": -3.0},
+            "route": lambda a, b, off=False: dict(route),
+            "providers_for": lambda coords: [],
+            "incidents_on_route": lambda *a, **k: ([dict(closure)], None),
+            "build_steps_index": lambda r: {"A1": self.ROUTE},
+            "junction_index": lambda c, i: {},
+            "locate_closure": lambda i, idx, c, jn: (55.5, -3.0, "near the middle"),
+            "reroute_avoiding": reroute,
+            "statutory_near_route": statutory,
+        }
+        fr.LEAKED.clear()
+        with ExitStack() as stack:
+            for name, fn in patches.items():
+                stack.enter_context(mock.patch.object(fr, name, fn))
+            o = fr.Opts("A", "B", tank=10, mpg=42, fuel=50, reserve=10,
+                        depart="2026-12-15 09:00", **opts)
+            return fr.build_plan(o)
+
+
+class StopsAreLookedForOnTheDiversion(PlanFixtures, unittest.TestCase):
+    """After a diversion replaced the route, the stops were still looked for,
+    and measured, along the road that is shut."""
+
+    def test_the_diversion_is_where_the_stops_come_from(self):
+        plan = self.run_plan(gh="http://localhost:8989")
+        self.assertEqual(self.calls["reroute"], 1)
+        self.assertIs(self.calls["stations_on"], self.DIVERSION)
+        self.assertEqual(len(plan["scored"]), 1)
+        self.assertLess(plan["scored"][0]["off_route"], 0.5)
+        self.assertEqual(fr.LEAKED, [], "a GraphHopper on this machine leaks nothing")
+
+
+class NothingLeavesUnseen(PlanFixtures, unittest.TestCase):
+    """Every call that gives the journey away is listed in the privacy
+    report, and --offline refuses it. Overpass, DGEG, the road number feeds
+    and a remote GraphHopper used to go out without a word."""
+
+    def setUp(self):
+        fr.LEAKED.clear()
+
+    def tearDown(self):
+        fr.LEAKED.clear()
+
+    def test_only_this_machine_counts_as_local(self):
+        for url in ("http://localhost:8989", "http://127.0.0.1:5000/", "http://[::1]:8989"):
+            self.assertTrue(fr._is_local(url), url)
+        for url in (None, "", "https://localhost.example.com", "http://myhost/?127.0.0.1",
+                    "https://graphhopper.com/api/1"):
+            self.assertFalse(fr._is_local(url), url)
+
+    def test_overpass_is_listed_and_refused_offline(self):
+        import tempfile
+        calls = []
+        real_cache, real_overpass = fr.CACHE, fr.overpass
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.overpass = lambda q, **k: calls.append(q) or {"elements": [
+                {"lat": 57.0, "lon": -4.0, "tags": {"name": "X"}}]}
+            coords = [(57.0 + i * 0.01, -4.0) for i in range(30)]
+            try:
+                with self.assertRaises(RuntimeError):
+                    fr.fuel_near_route(coords, offline=True)
+                self.assertEqual(calls, [])
+                self.assertEqual(fr.LEAKED, [])
+                fr.fuel_near_route(coords)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(fr.LEAKED and fr.LEAKED[0].startswith("Overpass"))
+                fr.LEAKED.clear()
+                fr.fuel_near_route(coords, offline=True)     # cached, so allowed
+                self.assertEqual(fr.LEAKED, [])
+            finally:
+                fr.CACHE, fr.overpass = real_cache, real_overpass
+
+    def test_portuguese_hours_are_listed_and_refused_offline(self):
+        import tempfile
+        calls = []
+        real_cache, real_text = fr.CACHE, fr.get_text
+        with tempfile.TemporaryDirectory() as d:
+            fr.CACHE = Path(d)
+            fr.get_text = lambda url, **k: calls.append(url) or '{"resultado": {}}'
+            try:
+                fr.enrich_portugal([{"pt_id": 7}], offline=True)
+                self.assertEqual(calls, [])
+                self.assertEqual(fr.LEAKED, [])
+                fr.enrich_portugal([{"pt_id": 7}])
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(fr.LEAKED and fr.LEAKED[0].startswith("DGEG"))
+            finally:
+                fr.CACHE, fr.get_text = real_cache, real_text
+
+    def test_road_number_feeds_are_listed_and_refused_offline(self):
+        asked = []
+        pr = {"name": "Autobahn", "box": (50.0, 60.0, -9.0, 2.0), "per_road": True,
+              "fn": lambda roads: asked.append(set(roads)) or fr.Found()}
+        real, real_health = fr.PROVIDERS, fr._health_record
+        fr.PROVIDERS, fr._health_record = [pr], (lambda *a: None)
+        route = _line(55.0, -3.0, 56.0, -3.0, 50)
+        try:
+            hits, err = fr.incidents_on_route({"A9"}, route, offline=True)
+            self.assertEqual(asked, [])
+            self.assertIn("skipped", err or "")
+            self.assertEqual(fr.LEAKED, [])
+            fr.incidents_on_route({"A9"}, route)
+            self.assertEqual(asked, [{"A9"}])
+            self.assertTrue(any("A9" in l for l in fr.LEAKED))
+        finally:
+            fr.PROVIDERS, fr._health_record = real, real_health
+
+    def test_a_remote_graphhopper_is_refused_offline(self):
+        plan = self.run_plan(gh="https://gh.example.com", offline=True)
+        self.assertEqual(self.calls["reroute"], 0)
+        self.assertTrue(any("--offline" in n for n in plan["notes"]))
+        self.assertEqual(fr.LEAKED, [])
+
+    def test_a_remote_graphhopper_is_listed(self):
+        self.run_plan(gh="https://gh.example.com")
+        self.assertEqual(self.calls["reroute"], 1)
+        self.assertTrue(any(l.startswith("GraphHopper") for l in fr.LEAKED))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

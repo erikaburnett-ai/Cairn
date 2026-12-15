@@ -244,6 +244,18 @@ def _inside(box, lat, lon):
 LEAKED = []                                     # calls that revealed a destination
 
 
+def _is_local(url):
+    """True when a server address points at this machine. A substring test
+    passed http://localhost.example.com and http://myhost/?127.0.0.1 too."""
+    if not url:
+        return False
+    try:
+        host = urllib.parse.urlparse(url).hostname or ""
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
 def local_postcodes():
     """OS Code-Point Open, if it's been downloaded. Fully offline."""
     f = CACHE / "postcodes.csv"
@@ -359,8 +371,8 @@ def route(a, b, offline=False):
         d["roads"] = set(d["roads"])
         d["cached"] = True
         return d
-    local_gh = GH_BASE and ("localhost" in GH_BASE or "127.0.0.1" in GH_BASE)
-    local_osrm = "localhost" in OSRM_BASE or "127.0.0.1" in OSRM_BASE
+    local_gh = _is_local(GH_BASE)
+    local_osrm = _is_local(OSRM_BASE)
     if GH_BASE and not local_osrm:
         if offline and not local_gh:
             raise SystemExit("--offline is set and --gh points off this machine. "
@@ -511,8 +523,12 @@ def nearest_index(lat, lon, coords):
 FUEL_CACHE_DAYS = 7
 
 
-def fuel_near_route(coords, radius_m=3000):
-    """Overpass 'around' query along a thinned version of the route polyline."""
+def fuel_near_route(coords, radius_m=3000, offline=False):
+    """Overpass 'around' query along a thinned version of the route polyline.
+
+    The query is the route itself, so it counts as leaving the machine, and
+    with offline set only a cached answer is used.
+    """
     poly = ",".join(f"{lat:.5f},{lon:.5f}" for lat, lon in thin(coords, 90))
     # hashlib, because Python randomises str.__hash__ per process and a cache
     # key that changes every run is not a cache. The radius is part of the
@@ -522,6 +538,9 @@ def fuel_near_route(coords, radius_m=3000):
     if cache_key.exists() and (time.time() - cache_key.stat().st_mtime) < FUEL_CACHE_DAYS * 86400:
         print("  (fuel data from local cache)", file=sys.stderr)
         return json.loads(cache_key.read_text())
+    if offline:
+        raise RuntimeError("not cached, and --offline is set (Overpass would be sent the route)")
+    LEAKED.append(f"Overpass      <- the route, as {poly.count(',') // 2 + 1} points")
 
     q = (f'[out:json][timeout:60];'
          f'(node["amenity"="fuel"](around:{radius_m},{poly});'
@@ -1812,7 +1831,8 @@ def providers_for(coords):
     return hits
 
 
-def incidents_on_route(route_roads, coords, corridor_miles=4.0, road_points=None):
+def incidents_on_route(route_roads, coords, corridor_miles=4.0, road_points=None,
+                       offline=False):
     """Tie incidents to this route, by whatever the feed gives us.
 
     corridor_miles applies to road-number feeds. Coordinate feeds use a much
@@ -1828,6 +1848,14 @@ def incidents_on_route(route_roads, coords, corridor_miles=4.0, road_points=None
     hits, problems = [], []
 
     for pr in provs:
+        # A feed asked one road at a time is sent the road numbers, which
+        # sketch the route. The national feeds are fetched whole.
+        if pr.get("per_road") and route_roads:
+            if offline:
+                problems.append(f"{pr['name']} skipped: --offline is set, and it "
+                                f"would be sent your road numbers")
+                continue
+            LEAKED.append(f"{pr['name']:<13} <- roads {', '.join(sorted(route_roads))}")
         found, issues = run_provider(pr, route_roads)
         problems += issues
         if found is None:
@@ -2423,39 +2451,69 @@ class _Unreadable(Exception):
     """The opening_hours string uses something this parser does not read."""
 
 
-def _osm_eval(spec, day, now, tail):
-    """(verdict, end) for one weekday of an OSM opening_hours string.
+_ADDITIVE = re.compile(r"(?<=\d),\s*(?=(?:Mo|Tu|We|Th|Fr|Sa|Su|PH)\b)")
+_DAY_CODE = re.compile(r"\b(?:Mo|Tu|We|Th|Fr|Sa|Su|PH)\b")
 
-    verdict is True, False, or None when no rule covers the day. end is the
-    minute the window we are in finishes, or None. With tail=True only the
-    part of an overnight window that falls after midnight counts, which is
-    how yesterday's rule can keep a forecourt open at one in the morning.
-    Later rules override earlier ones, which is the OSM rule.
+
+def _osm_rules(spec):
+    """The pieces of an opening_hours string, as (rule, additive, days, times).
+
+    Rules split by ';' are normal: a later one that names a day replaces
+    everything earlier said about that day. A ', ' followed by more days
+    starts an additive piece of the same rule, which only adds windows:
+    "Mo-Sa 09:00-12:00, We 15:00-18:00" is open on Wednesday afternoon as
+    well, and nobody else is. days is None when the piece names no day,
+    which means every day.
     """
-    verdict, end = None, None
-    for rule in spec.split(";"):
+    out = []
+    for i, rule in enumerate(spec.split(";")):
         rule = rule.strip()
         if not rule:
             continue
-        m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", rule)
-        daypart, timepart = m.group(1).strip(), m.group(2).strip()
-        if daypart:
-            days = _osm_days(daypart)
-            if days is None:
-                raise _Unreadable
-            if day not in days:
-                continue
-        # no daypart means the rule applies every day
+        for k, part in enumerate(_ADDITIVE.split(rule)):
+            m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", part.strip())
+            daypart, timepart = m.group(1).strip(), m.group(2).strip()
+            days = None
+            if daypart:
+                days = _osm_days(daypart)
+                if days is None:
+                    raise _Unreadable
+            if _DAY_CODE.search(timepart):
+                raise _Unreadable       # a day list this parser could not split
+            if k and timepart.lower() in ("off", "closed"):
+                raise _Unreadable       # an additive off is too rare to guess at
+            out.append((i, bool(k), days, timepart))
+    return out
+
+
+def _osm_eval(spec, day, now, tail):
+    """(verdict, end, rule) for one weekday of an OSM opening_hours string.
+
+    verdict is True, False, or None when no rule covers the day. end is the
+    minute the window we are in finishes, or None. rule is the number of the
+    ';' rule that gave the open verdict. With tail=True only the part of an
+    overnight window that falls after midnight counts, which is how
+    yesterday's rule can keep a forecourt open at one in the morning.
+    """
+    verdict, end, source = None, None, None
+    for i, additive, days, timepart in _osm_rules(spec):
+        if days is not None and day not in days:
+            continue
         if timepart.lower() in ("off", "closed"):
-            verdict, end = False, None
+            verdict, end, source = False, None, None
             continue
         if timepart == "24/7":
-            verdict, end = not tail, None
+            if additive and verdict:
+                continue
+            verdict, end, source = (not tail), None, (None if tail else i)
             continue
         windows = re.findall(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", timepart)
         if not windows:
             raise _Unreadable
-        verdict, end = False, None
+        if not additive:
+            verdict, end, source = False, None, None
+        elif verdict is None:
+            verdict = False
         for h1, m1, h2, m2 in windows:
             start, stop = int(h1) * 60 + int(m1), int(h2) * 60 + int(m2)
             overnight = stop <= start
@@ -2464,23 +2522,8 @@ def _osm_eval(spec, day, now, tail):
             else:
                 inside = now >= start if overnight else start <= now < stop
             if inside:
-                verdict, end = True, stop
-    return verdict, end
-
-
-def _osm_off(spec, day):
-    """True when the last rule that names this weekday says it is off."""
-    off = False
-    for rule in spec.split(";"):
-        m = re.match(r"^([A-Za-z,\-]*)\s*(.*)$", rule.strip())
-        daypart, timepart = m.group(1).strip(), m.group(2).strip()
-        if daypart:
-            days = _osm_days(daypart)
-            if days is None or day not in days:
-                continue
-        # no daypart means the rule applies every day
-        off = timepart.lower() in ("off", "closed")
-    return off
+                verdict, end, source = True, stop, i
+    return verdict, end, source
 
 
 def _osm_open(spec, when):
@@ -2491,20 +2534,25 @@ def _osm_open(spec, when):
     if s in ("24/7", "Mo-Su 00:00-24:00", "00:00-24:00"):
         return True, None
     now = when.hour * 60 + when.minute
+    today = DAYS[when.weekday()]
     try:
         # Yesterday's overnight window comes first: it is the reason a
         # forecourt is open at 01:00 when today's rule has not started yet.
         try:
-            carried, end = _osm_eval(s, DAYS[(when - timedelta(days=1)).weekday()], now, True)
+            carried, end, source = _osm_eval(s, DAYS[(when - timedelta(days=1)).weekday()], now, True)
         except _Unreadable:
             carried = False         # yesterday's odd rule says nothing about today
-        # An "off" rule for today shuts the whole day, including the part of
-        # yesterday's window that runs past midnight. That is the OSM
-        # specification, and what opening_hours.js does: "Mo-Sa 08:00-02:00;
-        # Su off" is shut at 01:00 on Sunday.
-        if carried and not _osm_off(s, DAYS[when.weekday()]):
-            return True, _hhmm_text(end)
-        verdict, end = _osm_eval(s, DAYS[when.weekday()], now, False)
+        # A later ';' rule that names today replaces the whole day, including
+        # the part of yesterday's window that runs past midnight. That is the
+        # OSM specification: "Sa 16:00-03:00; Su 16:00-23:00" and
+        # "Mo-Sa 08:00-02:00; Su off" are both shut at 01:00 on Sunday. Joined
+        # with ', ' instead, the Saturday window carries on.
+        if carried:
+            named = [i for i, additive, days, _ in _osm_rules(s)
+                     if not additive and (days is None or today in days)]
+            if not named or max(named) <= source:
+                return True, _hhmm_text(end)
+        verdict, end, _ = _osm_eval(s, today, now, False)
     except _Unreadable:
         return None, None
     return verdict, (_hhmm_text(end) if verdict and end is not None else None)
@@ -2984,7 +3032,7 @@ def _pt_window(text):
     return _hours(windows=[[o, c]]) if o is not None and c is not None else None
 
 
-def enrich_portugal(rows, workers=8, max_age_days=7):
+def enrich_portugal(rows, workers=8, max_age_days=7, offline=False):
     """Fill in opening hours for the Portuguese stations on this route.
 
     One call per station, so it runs only on the shortlist and keeps what
@@ -3000,6 +3048,12 @@ def enrich_portugal(rows, workers=8, max_age_days=7):
     want = [r for r in rows
             if str(r.get("pt_id")) not in known
             or (known[str(r["pt_id"])].get("at", 0) < fresh)]
+    # The stations asked about are the ones beside the route, so the list of
+    # ids gives the route away. Offline, only what is already kept is used.
+    if offline:
+        want = []
+    elif want:
+        LEAKED.append(f"DGEG          <- hours for {len(want)} stations beside the route")
 
     def fetch(r):
         # A failed call is not an answer. Storing it as "no hours" would hide
@@ -3075,7 +3129,7 @@ FUEL_REGISTERS = [
 ]
 
 
-def statutory_near_route(coords):
+def statutory_near_route(coords, offline=False):
     """Every compulsory register that this route passes through, merged.
 
     Returns the stations and a list of problems. A route from Cardiff to
@@ -3097,7 +3151,7 @@ def statutory_near_route(coords):
             # fetched here, for the handful of stations beside this route,
             # rather than for the whole country.
             try:
-                rows = reg["enrich"](rows)
+                rows = reg["enrich"](rows, offline=offline)
             except Exception as e:
                 problems.append(f"{reg['name']} hours unavailable: {str(e)[:60]}")
         if rows:
@@ -3445,6 +3499,54 @@ class Opts:
         self.escapes = int(escapes or 0)
 
 
+def score_stations(stations, coords, range_miles, depart, total_hours,
+                   total_miles, start_tz, cache=None):
+    """Every station the car can reach on this line, with its arrival time
+    and whether it will be open then.
+
+    Reach counts the miles off the road as well as the miles along it: a
+    forecourt three miles down a side road at mile 198 of a 200 mile range
+    is out of reach, because the car has to get there.
+    """
+    cache = {} if cache is None else cache
+    cum = cumulative_miles(coords)
+    scored = []
+    for st in stations:
+        best_i = nearest_index(st["lat"], st["lon"], coords)
+        best_d = haversine_miles((st["lat"], st["lon"]), coords[best_i])
+        along = cum[best_i]
+        off = st.get("off_route", best_d)
+        if along + off > range_miles or along < 1:
+            continue
+        eta = depart + timedelta(hours=total_hours * (along / total_miles))
+        # The clock on the dashboard says one thing and the clock on the
+        # forecourt door says another. The arrival time printed stays the
+        # driver's, and the opening hours are checked against the
+        # forecourt's own.
+        here_tz = zone_for_station(st, start_tz)
+        local_eta = shift_between(eta, start_tz, here_tz)
+        # Any station from a statutory register carries ff_hours. The test
+        # used to be the word "fuelfinder", so the day France and Spain
+        # arrived every one of their 21,000 forecourts would have been read
+        # with the OpenStreetMap parser, against an "hours" field they do
+        # not have, and come back as hours unknown.
+        if st.get("ff_hours"):
+            hol = cache.setdefault("_holidays", bank_holidays()) \
+                if st.get("source") == "fuelfinder" else None
+            bh = ff_bank_holiday(st, local_eta, hol) if st.get("source") == "fuelfinder" else None
+            is_open = ff_open_at(st, local_eta, hol)
+            shuts = ff_closes_at(st, local_eta, hol)
+        else:
+            bh = None
+            is_open = parse_hours(st.get("hours"), local_eta)
+            shuts = closes_at(st.get("hours"), local_eta)
+
+        scored.append({**st, "along": along, "off_route": off,
+                       "eta": eta, "local_eta": local_eta,
+                       "open": is_open, "shuts": shuts, "bank_holiday": bh})
+    return scored
+
+
 def build_plan(o):
     """Everything, computed, nothing printed. The CLI and the server both call this."""
     notes = []
@@ -3479,9 +3581,17 @@ def build_plan(o):
 
     plan["providers"] = [pr["name"] for pr in providers_for(r["coords"])]
     hits, err = incidents_on_route(plan["roads"], r["coords"],
-                                   road_points=r.get("road_points"))
+                                   road_points=r.get("road_points"), offline=o.offline)
     plan["hits"], plan["incident_error"] = hits or [], err
     plan["blocked"] = any(i["rank"] <= 1 for i in (hits or []))
+
+    # A GraphHopper off this machine is sent the journey for every diversion
+    # and escape route, so offline it is not asked at all.
+    gh = o.gh
+    if gh and not _is_local(gh) and o.offline:
+        notes.append("Diversions and escape routes skipped: --offline is set "
+                     "and --gh is not on this machine.")
+        gh = None
 
     # locate the serious ones, then route around them if an engine is available
     plan["located"], plan["reroute"], plan["reroute_error"] = [], None, None
@@ -3494,9 +3604,12 @@ def build_plan(o):
             if got:
                 i["where"] = got[2]
                 plan["located"].append((got[0], got[1]))
-        if plan["located"] and o.gh:
+        if plan["located"] and gh:
+            if not _is_local(gh):
+                LEAKED.append(f"GraphHopper  <- a diversion, {a['lat']:.3f},{a['lon']:.3f} "
+                              f"to {b['lat']:.3f},{b['lon']:.3f}")
             try:
-                plan["reroute"] = reroute_avoiding(a, b, plan["located"], o.gh)
+                plan["reroute"] = reroute_avoiding(a, b, plan["located"], gh)
             except Exception as e:
                 plan["reroute_error"] = str(e)[:90]
 
@@ -3504,15 +3617,21 @@ def build_plan(o):
     # anything is shut today, because the point of them is the closure that
     # appears after you have left and out of reach of any signal.
     plan["escapes"] = []
-    if getattr(o, "escapes", 0) and o.gh:
+    if getattr(o, "escapes", 0) and gh:
+        if not _is_local(gh):
+            LEAKED.append(f"GraphHopper  <- up to {o.escapes} escape routes along the route")
         try:
-            plan["escapes"] = escape_routes(r, o.gh, samples=o.escapes)
+            plan["escapes"] = escape_routes(r, gh, samples=o.escapes)
         except Exception as e:
             plan["reroute_error"] = (plan.get("reroute_error") or "") + f" escapes: {str(e)[:60]}"
 
-    # a real diversion replaces the guessed one
+    # a real diversion replaces the guessed one, and it is the road the car
+    # will actually be on, so the fuel stops are looked for along it too
+    drive = r["coords"]
     if plan["reroute"]:
         extra = plan["reroute"]["miles"] - r["miles"]
+        if extra > 0.5 and plan["reroute"].get("coords"):
+            drive = plan["reroute"]["coords"]
         if extra > 0.5:
             total_miles = plan["reroute"]["miles"]
             total_hours = plan["reroute"]["hours"]
@@ -3525,56 +3644,24 @@ def build_plan(o):
     if plan["makes_it"]:
         return plan
 
-    stations, used, problems = statutory_near_route(r["coords"])
+    stations, used, problems = statutory_near_route(drive, offline=o.offline)
     notes += problems
     if stations:
         plan["source"] = ",".join(used)
     else:
         try:
-            stations = fuel_near_route(r["coords"])
+            stations = fuel_near_route(drive, offline=o.offline)
             plan["source"] = "osm"
         except RuntimeError as e:
             notes.append(f"No fuel data: {e}")
             return plan
 
-    cum = cumulative_miles(r["coords"])
-    scored = []
-    for st in stations:
-        best_i = nearest_index(st["lat"], st["lon"], r["coords"])
-        best_d = haversine_miles((st["lat"], st["lon"]), r["coords"][best_i])
-        along = cum[best_i]
-        if along > range_miles or along < 1:
-            continue
-        eta = depart + timedelta(hours=total_hours * (along / total_miles))
-        # The clock on the dashboard says one thing and the clock on the
-        # forecourt door says another. The arrival time printed stays the
-        # driver's, and the opening hours are checked against the
-        # forecourt's own.
-        here_tz = zone_for_station(st, start_tz)
-        local_eta = shift_between(eta, start_tz, here_tz)
-        # Any station from a statutory register carries ff_hours. The test
-        # used to be the word "fuelfinder", so the day France and Spain
-        # arrived every one of their 21,000 forecourts would have been read
-        # with the OpenStreetMap parser, against an "hours" field they do
-        # not have, and come back as hours unknown.
-        if st.get("ff_hours"):
-            hol = plan.setdefault("_holidays", bank_holidays()) \
-                if st.get("source") == "fuelfinder" else None
-            bh = ff_bank_holiday(st, local_eta, hol) if st.get("source") == "fuelfinder" else None
-            is_open = ff_open_at(st, local_eta, hol)
-            shuts = ff_closes_at(st, local_eta, hol)
-        else:
-            bh = None
-            is_open = parse_hours(st.get("hours"), local_eta)
-            shuts = closes_at(st.get("hours"), local_eta)
-
-        scored.append({**st, "along": along, "off_route": st.get("off_route", best_d),
-                       "eta": eta, "local_eta": local_eta,
-                       "open": is_open, "shuts": shuts, "bank_holiday": bh})
+    scored = score_stations(stations, drive, range_miles, depart,
+                            total_hours, total_miles, start_tz, plan)
     scored.sort(key=lambda s: -s["along"])
     plan["scored"] = scored
     if getattr(o, "verify", False) and plan["source"] == "fuelfinder":
-        plan["verify"] = cross_check(scored, r["coords"])
+        plan["verify"] = cross_check(scored, drive, offline=o.offline)
 
     usable = [s for s in scored if s["open"] is True]
     # Italy's register publishes prices and no hours at all, so on a Milan
@@ -3620,7 +3707,7 @@ def build_plan(o):
 
 
 
-def cross_check(stations, coords):
+def cross_check(stations, coords, offline=False):
     """Second-source every stop against OpenStreetMap.
 
     The statutory register is authoritative for the United Kingdom, so
@@ -3628,7 +3715,7 @@ def cross_check(stations, coords):
     Anything in both is as confirmed as it gets without driving there.
     """
     try:
-        osm = fuel_near_route(coords, radius_m=2000)
+        osm = fuel_near_route(coords, radius_m=2000, offline=offline)
     except Exception as e:
         return f"OpenStreetMap unavailable, no second source ({str(e)[:40]})"
     near = lambda s, lst: any(
