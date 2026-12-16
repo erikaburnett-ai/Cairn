@@ -33,7 +33,7 @@ as an upstream attached to a gateway, without requiring any of the three.
 #  your option) any later version. See https://www.gnu.org/licenses/
 #
 
-import argparse, json, sys, traceback
+import argparse, json, re, sys, traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -69,8 +69,11 @@ JOURNEY = {
                     "along the route, before departure. Needs a local "
                     "routing engine. 0 disables it."},
         "offline": {"type": "boolean", "default": False, "description":
-                    "Refuse any call that would reveal the destination to a "
-                    "third party. Needs cached or local geocoding and routing."},
+                    "Refuse any call that would reveal the journey to a third "
+                    "party. Needs cached or local geocoding and routing. "
+                    "Whole national closure feeds, and a fuel register with "
+                    "no copy on this machine, are still fetched, as they say "
+                    "nothing about the journey."},
     },
     "required": ["origin", "destination"],
 }
@@ -124,8 +127,9 @@ TOOLS = [
             "radius_miles": {"type": "number", "default": 5},
             "limit": {"type": "integer", "default": 12},
             "offline": {"type": "boolean", "default": False, "description":
-                        "Use only copies already on this machine. Nothing "
-                        "about the point is sent anywhere."},
+                        "Nothing that gives the point away is sent anywhere. "
+                        "A national fuel register with no copy on this "
+                        "machine is still downloaded whole."},
         },
         "required": ["at"]}},
 ]
@@ -210,22 +214,37 @@ def t_plan_journey(a):
 
 
 def t_road_closures(a):
-    roads = {str(r).strip().upper() for r in a.get("roads") or [] if str(r).strip()}
+    given = a.get("roads") or []
+    # "A9,M80" typed as one string would otherwise be read letter by letter.
+    if isinstance(given, str):
+        given = re.split(r"[\s,;]+", given)
+    if not isinstance(given, list):
+        raise ValueError("roads must be a list of road numbers, for example ['A9','M80']")
+    roads = {str(r).strip().upper() for r in given if str(r).strip()}
     if not roads:
         raise ValueError("give at least one road number")
     near = a.get("near")
     at = point(near, "near") if near else None
 
-    found, problems = [], []
+    found, problems, asked = [], [], 0
     for pr in c.PROVIDERS:
-        if pr.get("per_road"):
-            continue                       # needs a route to know what to ask
         if at and not c._inside(pr["box"], *at):
             continue
         nb = pr.get("not_box")
         if at and nb and c._inside(nb, *at):
             continue
-        got, issues = c.run_provider(pr)
+        if pr.get("per_road") and not at:
+            # Asked road by road, so it is sent the road numbers. Without a
+            # position that would send them to every such feed in Europe.
+            problems.append(f"{pr['name']} answers road by road and was not asked, "
+                            f"as no position inside it was given.")
+            continue
+        asked += 1
+        if pr.get("per_road"):
+            c.LEAKED.append(f"{pr['name']:<13} <- roads {', '.join(sorted(roads))}")
+            got, issues = c.run_provider(pr, roads)
+        else:
+            got, issues = c.run_provider(pr)
         problems += issues
         for i in got or []:
             if i["roads"] & roads:
@@ -234,6 +253,11 @@ def t_road_closures(a):
                               "direction": i["direction"], "since": i["start"],
                               "rank": i["rank"], "desc": i["desc"][:300]})
     found.sort(key=lambda i: i["rank"])
+    if at and not asked:
+        # Nothing watches this spot, so an empty list here means not known,
+        # never clear.
+        problems.append("No closure source covers this position, so nothing "
+                        "here can say whether these roads are clear.")
     return {"asked": sorted(roads), "near": near,
             "scoped_to_point": bool(at),
             "count": len(found), "closures": found[:40],
@@ -289,7 +313,8 @@ def t_forecourts_near(a):
                 for t in stations)]
         except Exception as e:
             notes.append(f"OpenStreetMap unavailable: {str(e)[:80]}")
-    hol = c.bank_holidays() if any(c.country_of(s) == "uk" for s in stations) else {}
+    hol = (c.bank_holidays(offline=offline, around=when.date())
+           if any(c.country_of(s) == "uk" for s in stations) else {})
     out = []
     for s in stations:
         d = c.haversine_miles((lat, lon), (s["lat"], s["lon"]))
@@ -328,9 +353,21 @@ def reply(msg_id, result=None, error=None):
     sys.stdout.flush()
 
 
+def failed(mid, text):
+    """A tool's error, with what left the machine before it stopped: a call
+    that fails halfway may already have sent the place to a geocoder."""
+    if c.LEAKED:
+        text += "\n\nLeft this machine before it stopped:\n" + "\n".join(c.LEAKED)
+    return reply(mid, {"content": [{"type": "text", "text": text}], "isError": True})
+
+
 def handle(msg):
+    if not isinstance(msg, dict):
+        return reply(None, error={"code": -32600, "message": "invalid request"})
     mid, method = msg.get("id"), msg.get("method")
     params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return reply(mid, error={"code": -32602, "message": "params must be an object"})
 
     if method == "initialize":
         return reply(mid, {
@@ -366,7 +403,10 @@ def handle(msg):
         # this the list grows for as long as the server runs.
         del c.LEAKED[:]
         try:
-            result = fn(params.get("arguments") or {})
+            args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+            result = fn(args)
             # An agent acting for somebody deserves to know what the answer
             # cost them in privacy, in the same payload as the answer.
             result["left_this_machine"] = list(c.LEAKED)
@@ -376,18 +416,14 @@ def handle(msg):
         except SystemExit as e:
             # Cairn exits on a bad postcode or an offline refusal. That is an
             # answer, so it returns as one instead of killing the server.
-            return reply(mid, {"content": [{"type": "text", "text": str(e)}],
-                               "isError": True})
+            return failed(mid, str(e))
         except ValueError as e:
             # Raised deliberately by the input checks above. The message is
             # already written for a reader, so the exception name is noise.
-            return reply(mid, {"content": [{"type": "text", "text": str(e)}],
-                               "isError": True})
+            return failed(mid, str(e))
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
-            return reply(mid, {"content": [{"type": "text",
-                                            "text": f"{type(e).__name__}: {e}"}],
-                               "isError": True})
+            return failed(mid, f"{type(e).__name__}: {e}")
         finally:
             del c.LEAKED[:]
 
@@ -424,7 +460,7 @@ def main():
             handle(msg)
         except Exception:
             traceback.print_exc(file=sys.stderr)
-            if msg.get("id") is not None:
+            if isinstance(msg, dict) and msg.get("id") is not None:
                 reply(msg["id"], error={"code": -32603, "message": "internal error"})
 
 

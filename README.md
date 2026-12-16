@@ -91,7 +91,7 @@ Measured on one 110-mile stretch of the A9:
 ## Install
 
 Python 3.9 or later, for `zoneinfo`, and `curl`, which macOS and most Linux
-systems already have. Cairn downloads through `curl` because some Python
+systems already have. The postcode download also needs `unzip`. Cairn downloads through `curl` because some Python
 builds fail a TLS handshake that curl completes. No Python packages to install.
 
 ```bash
@@ -135,12 +135,12 @@ python3 cairn.py --from "G1 1AB" --to "KW14 8AA" --fuel 60 --offline --privacy
 | `--tank` `--mpg` `--fuel` | tank size (litres, or US gallons with `--units us`), miles per gallon, percent remaining |
 | `--reserve` | percent of the tank you want left on arrival, default 10 |
 | `--depart` | when you leave, such as `2026-10-18T07:00`, in local time at the start |
-| `--detour` | extra miles, when rerouting is unavailable |
+| `--detour` | extra miles, when rerouting is unavailable. Counted before every stop, since where the diversion falls is not known |
 | `--units` | `uk` (litres, UK gallons for mpg) or `us` (US gallons) |
 | `--gh` | GraphHopper URL for live rerouting |
 | `--escapes N` | work out the way round a closure at N points, before you leave |
 | `--osrm` | your own OSRM server, such as `http://localhost:5000` |
-| `--offline` | send nothing that would reveal the journey: no place names, coordinates or route |
+| `--offline` | send nothing that would reveal the journey: no place names, coordinates or route. Whole national closure feeds, and a fuel register with no copy on this machine, are still fetched when there is a signal, as they say nothing about the journey |
 | `--privacy` | report what left the machine |
 | `--verify` | second-source every stop against OpenStreetMap |
 | `--out` | write the offline page |
@@ -156,11 +156,13 @@ at home, with a connection, before you leave.
    routes and escapes are worked out on this machine.
 3. Run the journey once with a signal, with the same `--from` and `--to`
    and with `--escapes` if you want them. That keeps the route, any place
-   names, the fuel registers and the OpenStreetMap forecourts on disk.
+   names, the fuel registers and the OpenStreetMap forecourts on disk. The
+   forecourts are looked up even when the tank reaches without a stop, and
+   the page lists them, in case plans change on the road.
 4. Write the phone page with `--out plan.html` and put it on your phone.
 
-After that, `--offline` plans the same journey with nothing sent anywhere,
-and says when a copy it used is old. Live closures cannot be cached: with
+After that, `--offline` plans the same journey with nothing about it sent
+anywhere, and says when a copy it used is old. Live closures cannot be cached: with
 no signal they are reported as not checked, never as clear.
 
 ## If the road ahead is shut
@@ -292,7 +294,7 @@ journey, and `--offline` refuses every one of them:
 | Nominatim gets a place name | type a postcode or `lat,lon` |
 | postcodes.io gets a postcode | `./get-postcodes.sh` |
 | OSRM or a remote GraphHopper gets two coordinates | `./setup-local-routing.sh` |
-| Overpass gets the route, for junction numbers and for stretches no fuel register covers | nothing yet, so `--offline` goes without both |
+| Overpass gets the route, for junction numbers and for stretches no fuel register covers | `--offline` uses what an earlier run kept, and goes without where nothing was kept |
 | Portugal's DGEG gets the stations beside the route, for their hours | `--offline` uses only the hours already kept from earlier runs |
 
 With a local GraphHopper the base route is computed there too, so `--offline`
@@ -342,7 +344,10 @@ converts it.
 JSON-RPC 2.0 over stdio, standard library, no Node and no SDK. Every answer
 from every tool carries `left_this_machine`, listing what that one call sent
 off the machine, so an agent acting for somebody can report what the answer
-cost them in privacy.
+cost them in privacy. An error lists it too, since a call can fail after it
+has asked a geocoder. With `near` inside Germany, `road_closures` asks the
+German feed too, which is sent the road numbers; without `near` it says the
+German feed was not asked. It also says so when no source covers `near`.
 
 It also attaches as an upstream to an MCP gateway such as
 [ToolFunnel](https://github.com/Rendeverance/toolfunnel), if you run many
@@ -359,7 +364,12 @@ python3 cairn-serve.py --bind 0.0.0.0 --gh http://localhost:8989
 It listens on port 8847 unless you give `--port`. When a closure source
 fails, `/live` keeps that source's last good answer, says how old it is,
 and never reports a road as clear on the strength of a source that did not
-answer.
+answer. An answer that came back incomplete is added to the last good copy
+rather than replacing it. A source the server cannot poll on its own, such as
+the German feed, which is asked road by road, is named as not checked, and a
+position no source covers gets "no closure source covers this position". The
+JSON from `/plan` carries `left_this_machine`, as the command line and the MCP
+tools do.
 
 | Endpoint | |
 |---|---|

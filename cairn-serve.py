@@ -91,12 +91,26 @@ def poll_closures():
                 by[name] = {"items": old["items"] if old else [],
                             "at": old["at"] if old else None,
                             "error": err or "did not answer"}
+            elif err:
+                # An answer that came with a problem, a page cut short or far
+                # fewer closures than usual, is not trusted to mean the rest
+                # have reopened. What it did say is added to the last good
+                # copy, and the source is shown as incomplete.
+                seen = {_key(c) for c in items}
+                kept = [c for c in (old["items"] if old else []) if _key(c) not in seen]
+                by[name] = {"items": items + kept, "at": now, "error": err,
+                            "partial": True, "since": old["at"] if old else None}
             else:
                 by[name] = {"items": items, "at": now, "error": None}
         STATE["closures"] = [c for v in by.values() for c in v["items"]]
         STATE["closures_at"] = now
         STATE["closures_error"] = "; ".join(problems) or None
         STATE["polls"] += 1
+
+
+def _key(c):
+    """The same closure from two polls."""
+    return (c.get("title"), c.get("type"), tuple(sorted(c.get("roads") or ())))
 
 
 def poll_fuel(registers=None):
@@ -196,7 +210,7 @@ class H(BaseHTTPRequestHandler):
         # driving past Blair Atholl. With no route to match against, the
         # only thing this endpoint knows is where the car says it is.
         near = q.get("near", "")
-        keep = set(sources)
+        keep = {pr["name"] for pr in fr.PROVIDERS}
         if near:
             try:
                 la, lo = (float(x) for x in near.split(",")[:2])
@@ -212,19 +226,34 @@ class H(BaseHTTPRequestHandler):
             return "not polled yet\n"
         stale = (datetime.now() - at).total_seconds() > STALE_AFTER_SECONDS
         lines = [f"{at:%H:%M} {'(stale)' if stale else ''}".strip()]
+        if near and not keep:
+            # Nothing here watches this spot, so nothing here can call it clear.
+            return "\n".join(lines + ["no closure source covers this position"]) + "\n"
         # A source that did not answer this time is named, with the time of
         # the copy still in use, so a quiet feed never reads as a clear road.
-        down = sorted(n for n in keep if sources.get(n, {}).get("error"))
-        for n in down[:3]:
-            got = sources[n]["at"]
-            lines.append(f"! {n[:16]} down, " +
-                         (f"using {got:%H:%M} copy" if got else "not checked"))
-        if len(down) > 3:
-            lines.append(f"! and {len(down) - 3} more down")
+        # So is one this server never asks, such as a feed that answers road
+        # by road and so needs a route first: its silence is not a clear road.
+        per_road = {pr["name"] for pr in fr.PROVIDERS if pr.get("per_road")}
+        gaps = []
+        for n in sorted(keep):
+            v = sources.get(n)
+            if n in per_road:
+                gaps.append(f"! {n[:16]} not checked here")
+            elif v is None:
+                gaps.append(f"! {n[:16]} not checked yet")
+            elif v.get("partial"):
+                gaps.append(f"! {n[:16]} incomplete" +
+                            (f", {v['since']:%H:%M} copy kept" if v.get("since") else ""))
+            elif v.get("error"):
+                gaps.append(f"! {n[:16]} down, " +
+                            (f"using {v['at']:%H:%M} copy" if v["at"] else "not checked"))
+        lines += gaps[:3]
+        if len(gaps) > 3:
+            lines.append(f"! and {len(gaps) - 3} more not fully checked")
         if not hits:
             roads = f" on {','.join(sorted(wanted))}" if wanted else ""
             lines.append(f"nothing known{roads}, but not every source answered"
-                         if down else f"clear{roads}")
+                         if gaps else f"clear{roads}")
         if wanted and not near:
             # Say whose A9 each one is, since nothing here can tell.
             lines.append("no position given, so every country's roads match")
@@ -263,10 +292,15 @@ class H(BaseHTTPRequestHandler):
         # on the network and read part of the reply.
         o.gh = GH_URL
         with PLAN_LOCK:
+            fr.LEAKED.clear()       # this plan's own record, and nobody else's
             try:
                 plan = fr.build_plan(o)
                 if path == "/plan":
-                    body = json.dumps(fr.plan_json(plan), indent=1)
+                    out = fr.plan_json(plan)
+                    # What this plan sent to other services, as the command
+                    # line and the MCP tools say it.
+                    out["left_this_machine"] = list(fr.LEAKED)
+                    body = json.dumps(out, indent=1)
                 else:
                     # Rendered in memory rather than through a temporary file.
                     body = fr.render_plan(plan)

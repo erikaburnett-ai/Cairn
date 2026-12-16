@@ -4,9 +4,16 @@
 # Source: Ordnance Survey Code-Point Open, via getthedata.com.
 # Open Government Licence. No registration, no account, no key.
 #
-# After this, any UK postcode you type is looked up on disk and nothing
-# about where you're going leaves the machine.
+# After this, any UK postcode you type is looked up on disk, so the postcode
+# itself is not sent to anybody. Needs curl and unzip.
 set -euo pipefail
+
+for tool in curl unzip; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "This script needs $tool, and it is not installed." >&2
+    exit 1
+  fi
+done
 
 CACHE="$(cd "$(dirname "$0")" && pwd)/cache"
 mkdir -p "$CACHE"
@@ -39,5 +46,9 @@ fi
 
 echo
 echo "Done. $(du -h postcodes.csv | cut -f1), $(wc -l < postcodes.csv | tr -d ' ') postcodes."
-echo "Postcodes now resolve offline. Try:"
+echo "Postcodes now resolve on this machine. The route still needs working out"
+echo "once with a signal, or a routing server on this machine, before --offline"
+echo "can plan it. For example, with a signal:"
+echo "  python3 cairn.py --from 'G1 1AB' --to 'KW14 8AA'"
+echo "and after that, anywhere:"
 echo "  python3 cairn.py --from 'G1 1AB' --to 'KW14 8AA' --offline"
