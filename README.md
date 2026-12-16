@@ -319,7 +319,10 @@ them. Cairn reads that from your machine and never from the repository. Either:
   `cairn.py`. Git ignores that file.
 
 Cairn sends `cairn/0.1.0 (+<repository link>; <your contact>)`. With nothing set
-it sends the version and the repository link only, and prints a warning.
+it sends the version and the repository link only, and prints a warning. Some
+road authorities' sites turn away anything that does not look like a web
+browser, so those few are sent a browser's identifier instead, with no contact
+in it.
 
 ## As an MCP server
 
