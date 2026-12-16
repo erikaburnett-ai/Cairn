@@ -48,6 +48,8 @@ STALE_AFTER_SECONDS = 30 * 60     # closures older than this are marked stale
 
 STATE = {
     "closures": [],
+    # name -> {"items": [...], "at": when they were fetched, "error": str or None}
+    "by_source": {},
     "closures_at": None,
     "closures_error": None,
     "fuel_count": 0,
@@ -58,23 +60,41 @@ STATE = {
     "serves": 0,
 }
 LOCK = threading.Lock()
+# build_plan keeps module-level records (what left the machine, which copies
+# were stale), so two plans at once would mix them up. One at a time.
+PLAN_LOCK = threading.Lock()
 GH_URL = None
 
 
 # ----------------------------------------------------------------- poller
 
 def poll_closures():
-    found, problems = [], []
+    """Ask every closure source once. Each keeps its own last good answer:
+    a source that fails, or comes back empty when it normally has plenty,
+    keeps what it said before, with the time it said it, and is marked as
+    down. Replacing everything with whatever answered would turn one
+    failed feed into "clear" on every road it covers."""
+    now = datetime.now()
+    problems, fresh = [], {}
     for pr in fr.PROVIDERS:
         if pr.get("per_road"):
             continue          # asks per road number, so it needs a route first
         got, issues = fr.run_provider(pr)
         problems += issues
-        found += got or []
+        down = got is None or (not got and bool(issues))
+        fresh[pr["name"]] = (None if down else list(got), "; ".join(issues) or None)
     with LOCK:
-        if found or not STATE["closures"]:
-            STATE["closures"] = found
-            STATE["closures_at"] = datetime.now()
+        by = STATE["by_source"]
+        for name, (items, err) in fresh.items():
+            old = by.get(name)
+            if items is None:
+                by[name] = {"items": old["items"] if old else [],
+                            "at": old["at"] if old else None,
+                            "error": err or "did not answer"}
+            else:
+                by[name] = {"items": items, "at": now, "error": None}
+        STATE["closures"] = [c for v in by.values() for c in v["items"]]
+        STATE["closures_at"] = now
         STATE["closures_error"] = "; ".join(problems) or None
         STATE["polls"] += 1
 
@@ -152,9 +172,10 @@ class H(BaseHTTPRequestHandler):
                 self.send(404, "no such endpoint. try / for the list.\n")
         except SystemExit as e:
             self.send(400, f"{e}\n")
-        except Exception as e:
+        except Exception:
+            # The detail goes to the server's own log, not to whoever asked.
             traceback.print_exc()
-            self.send(500, f"{type(e).__name__}: {e}\n")
+            self.send(500, "something went wrong on the server. Its log has the detail.\n")
 
     # ---- /live : the one that matters in a moving car
 
@@ -165,7 +186,8 @@ class H(BaseHTTPRequestHandler):
         so this returns a few hundred bytes and nothing else.
         """
         with LOCK:
-            closures, at, err = list(STATE["closures"]), STATE["closures_at"], STATE["closures_error"]
+            closures, at = list(STATE["closures"]), STATE["closures_at"]
+            sources = {n: dict(v) for n, v in STATE["by_source"].items()}
         wanted = {r.strip().upper() for r in q.get("roads", "").split(",") if r.strip()}
         hits = [c for c in closures if (c["roads"] & wanted)] if wanted else closures
 
@@ -174,7 +196,7 @@ class H(BaseHTTPRequestHandler):
         # driving past Blair Atholl. With no route to match against, the
         # only thing this endpoint knows is where the car says it is.
         near = q.get("near", "")
-        country = None
+        keep = set(sources)
         if near:
             try:
                 la, lo = (float(x) for x in near.split(",")[:2])
@@ -182,17 +204,27 @@ class H(BaseHTTPRequestHandler):
                         if fr._inside(pr["box"], la, lo)
                         and not (pr.get("not_box") and fr._inside(pr["not_box"], la, lo))}
                 hits = [c for c in hits if c["source"] in keep]
-                country = ", ".join(sorted(keep)) or None
             except (ValueError, TypeError):
                 pass
         hits.sort(key=lambda c: c["rank"])
 
-        stale = at and (datetime.now() - at).total_seconds() > STALE_AFTER_SECONDS
+        if at is None:
+            return "not polled yet\n"
+        stale = (datetime.now() - at).total_seconds() > STALE_AFTER_SECONDS
         lines = [f"{at:%H:%M} {'(stale)' if stale else ''}".strip()]
-        if err and not hits:
-            lines.append(f"! {err[:60]}")
+        # A source that did not answer this time is named, with the time of
+        # the copy still in use, so a quiet feed never reads as a clear road.
+        down = sorted(n for n in keep if sources.get(n, {}).get("error"))
+        for n in down[:3]:
+            got = sources[n]["at"]
+            lines.append(f"! {n[:16]} down, " +
+                         (f"using {got:%H:%M} copy" if got else "not checked"))
+        if len(down) > 3:
+            lines.append(f"! and {len(down) - 3} more down")
         if not hits:
-            lines.append("clear" + (f" on {','.join(sorted(wanted))}" if wanted else ""))
+            roads = f" on {','.join(sorted(wanted))}" if wanted else ""
+            lines.append(f"nothing known{roads}, but not every source answered"
+                         if down else f"clear{roads}")
         if wanted and not near:
             # Say whose A9 each one is, since nothing here can tell.
             lines.append("no position given, so every country's roads match")
@@ -230,17 +262,20 @@ class H(BaseHTTPRequestHandler):
         # the query string would let any caller point this box at any address
         # on the network and read part of the reply.
         o.gh = GH_URL
-        try:
-            plan = fr.build_plan(o)
-        finally:
-            # A long-running server would otherwise keep every destination
-            # anybody asked about, in memory, for as long as it ran.
-            fr.LEAKED.clear()
-        if path == "/plan":
-            self.send(200, json.dumps(fr.plan_json(plan), indent=1), "application/json")
-        else:
-            # Rendered in memory rather than through a temporary file.
-            self.send(200, fr.render_plan(plan), "text/html; charset=utf-8")
+        with PLAN_LOCK:
+            try:
+                plan = fr.build_plan(o)
+                if path == "/plan":
+                    body = json.dumps(fr.plan_json(plan), indent=1)
+                else:
+                    # Rendered in memory rather than through a temporary file.
+                    body = fr.render_plan(plan)
+            finally:
+                # A long-running server would otherwise keep every destination
+                # anybody asked about, in memory, for as long as it ran.
+                fr.LEAKED.clear()
+        self.send(200, body, "application/json" if path == "/plan"
+                  else "text/html; charset=utf-8")
 
     # ---- status
 
@@ -320,11 +355,11 @@ def main():
     GH_URL = a.gh
     REGISTERS = ({x.strip() for x in a.registers.split(",") if x.strip()}
                  if a.registers else None)
-    # route() reads the module-level GH_BASE, so a served plan routed through
-    # the public OSRM even with a local GraphHopper sitting right there.
+    # route() reads the module-level GH_BASE, so it is set here as well, or a
+    # served plan would go to the public OSRM past a local GraphHopper.
     fr.GH_BASE = a.gh.rstrip("/") if a.gh else None
 
-    print(f"Cairn serve")
+    print("Cairn serve")
     print(f"  listening   http://{a.bind}:{a.port}")
     print(f"  routing     {a.gh or fr.OSRM_BASE}")
     print(f"  providers   {', '.join(p['name'] for p in fr.PROVIDERS) or 'none registered'}")
@@ -343,7 +378,7 @@ def main():
 
     threading.Thread(target=poller, args=(a.closure_mins, a.fuel_hours), daemon=True).start()
     srv = ThreadingHTTPServer((a.bind, a.port), H)
-    print(f"\n  Ready. Ctrl-C to stop.\n")
+    print("\n  Ready. Ctrl-C to stop.\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

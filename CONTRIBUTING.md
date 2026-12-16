@@ -50,7 +50,7 @@ for the public route before writing a country off.
 
 ## House rules
 
-- **Standard library only.** No dependencies, in any of the three Python files.
+- **Standard library only.** No Python packages, in any of the four Python files. curl is the one outside tool.
 - **Tests pass.** `python3 test_cairn.py` before you open the pull request.
   `--live` hits the real feeds and is expected to break when a source changes.
 - **A silent failure is worse than a crash.** A scraped page that gets

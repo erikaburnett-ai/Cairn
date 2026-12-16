@@ -51,7 +51,8 @@ JOURNEY = {
                    "or 'lat,lon'. Coordinates reveal nothing to a geocoder."},
         "destination": {"type": "string", "description": "Same forms as origin."},
         "tank_litres": {"type": "number", "default": 55, "description":
-                        "Tank size in litres, or in US gallons when units is 'us'."},
+                        "Tank size in litres, whatever units is set to. With "
+                        "units 'us' it is converted to US gallons for you."},
         "mpg": {"type": "number", "default": 42, "description":
                 "Fuel consumption. UK gallons unless units is 'us'."},
         "fuel_percent": {"type": "number", "default": 50, "description":
@@ -122,6 +123,9 @@ TOOLS = [
                      "ISO 8601. Defaults to now in that location's time zone."},
             "radius_miles": {"type": "number", "default": 5},
             "limit": {"type": "integer", "default": 12},
+            "offline": {"type": "boolean", "default": False, "description":
+                        "Use only copies already on this machine. Nothing "
+                        "about the point is sent anywhere."},
         },
         "required": ["at"]}},
 ]
@@ -135,9 +139,11 @@ ARGS = None
 # Trusting that on this tool is the wrong call: the question it answers is
 # "will I make it", and mpg=420 from a typo returns makes_it=true to somebody
 # who will run dry. Nonsense is refused with a sentence saying what is wrong.
+# The journey limits are the planner's own, so the two cannot drift apart.
 RANGES = {
-    "tank_litres": (1, 1000), "mpg": (1, 300), "fuel_percent": (0, 100),
-    "reserve_percent": (0, 100), "escapes": (0, 40), "radius_miles": (0.1, 200),
+    "tank_litres": c.Opts.LIMITS["tank"], "mpg": c.Opts.LIMITS["mpg"],
+    "fuel_percent": c.Opts.LIMITS["fuel"], "reserve_percent": c.Opts.LIMITS["reserve"],
+    "escapes": c.Opts.LIMITS["escapes"], "radius_miles": (0.1, 200),
     "limit": (1, 200),
 }
 
@@ -189,8 +195,7 @@ def t_plan_journey(a):
         raise ValueError("units must be 'uk' or 'us'")
     when_from(a, "depart")                       # validated here, parsed by Cairn
     # The planner takes the tank in whatever unit `units` names, and this
-    # field is advertised as litres. Without the conversion, 60 litres was
-    # read as 60 US gallons and the range came out nearly four times too far.
+    # field is always litres, so with units 'us' it is converted here.
     tank = number(a, "tank_litres", 55)
     if (a.get("units") or "uk") == "us":
         tank = tank / c.LITRES_PER_GALLON["us"]
@@ -201,13 +206,7 @@ def t_plan_journey(a):
                depart=a.get("depart"), units=a.get("units") or "uk",
                offline=bool(a.get("offline")), gh=ARGS.gh,
                escapes=int(number(a, "escapes", 0)))
-    before = len(c.LEAKED)
-    plan = c.build_plan(o)
-    out = c.plan_json(plan)
-    # An agent acting for somebody deserves to know what the answer cost
-    # them in privacy, in the same payload as the answer.
-    out["left_this_machine"] = list(c.LEAKED[before:])
-    return out
+    return c.plan_json(c.build_plan(o))
 
 
 def t_road_closures(a):
@@ -255,6 +254,7 @@ def t_forecourts_near(a):
     when = c.parse_depart(a["when"], tz) if a.get("when") else c.local_now(tz)
     radius = number(a, "radius_miles", 5)
     limit = int(number(a, "limit", 12))
+    offline = bool(a.get("offline"))
 
     # Same path build_plan uses: every national register whose box contains
     # the point, falling back to OpenStreetMap where none does. A point in
@@ -265,12 +265,12 @@ def t_forecourts_near(a):
         if not c._inside(reg["box"], lat, lon):
             continue
         try:
-            rows, stale = c.load_register(reg)
+            rows, stale = c.load_register(reg, offline=offline)
             if stale:
                 notes.append(stale)
             rows = c._near(rows, here, corridor_miles=radius)
             if rows and reg.get("enrich"):
-                rows = reg["enrich"](rows, offline=False)
+                rows = reg["enrich"](rows, offline=offline)
             stations += rows
         except Exception as e:
             notes.append(f"{reg['name']} unavailable: {str(e)[:60]}")
@@ -282,23 +282,28 @@ def t_forecourts_near(a):
     if not any(c.haversine_miles((lat, lon), (s["lat"], s["lon"])) <= near
                for s in stations):
         try:
-            found = c.fuel_near_route(here, radius_m=int(radius * 1609))
+            found = c.fuel_near_route(here, radius_m=int(radius * 1609),
+                                      offline=offline)
             stations += [s for s in found if not any(
                 c.haversine_miles((s["lat"], s["lon"]), (t["lat"], t["lon"])) < 0.1
                 for t in stations)]
         except Exception as e:
-            notes.append(f"OpenStreetMap unavailable: {str(e)[:60]}")
-    hol = c.bank_holidays() if any((s.get("ff_hours") or {}).get("bank_holiday")
-                                   for s in stations) else {}
+            notes.append(f"OpenStreetMap unavailable: {str(e)[:80]}")
+    hol = c.bank_holidays() if any(c.country_of(s) == "uk" for s in stations) else {}
     out = []
     for s in stations:
         d = c.haversine_miles((lat, lon), (s["lat"], s["lon"]))
         if d > radius:
             continue
-        is_open, shuts, bh = c.station_status(s, when, hol)
+        local = c.shift_between(when, tz, c.zone_for_station(s, tz))
+        s = c.station_at(s, local)
+        is_open, shuts, bh, bh_known = c.station_status(s, local, hol)
         out.append({"name": s["name"], "lat": s["lat"], "lon": s["lon"],
                     "miles_away": round(d, 2), "open": is_open, "shuts": shuts,
-                    "bank_holiday": bh, "prices": s.get("prices") or {},
+                    "bank_holiday": bh, "holiday_hours_published": bh_known,
+                    "temporarily_closed": bool(s.get("temp_closed")),
+                    "sold_out": s.get("sold_out") or [],
+                    "prices": s.get("prices") or {},
                     "phone": s.get("phone", ""), "toilets": s.get("toilets"),
                     "motorway_services": bool(s.get("motorway")),
                     "hours_source": s.get("source", "openstreetmap")})
@@ -356,8 +361,15 @@ def handle(msg):
         fn = HANDLERS.get(name)
         if not fn:
             return reply(mid, error={"code": -32602, "message": f"no tool named {name}"})
+        # Each answer reports what that one call sent off the machine, so
+        # the record starts empty and is emptied again afterwards. Without
+        # this the list grows for as long as the server runs.
+        del c.LEAKED[:]
         try:
             result = fn(params.get("arguments") or {})
+            # An agent acting for somebody deserves to know what the answer
+            # cost them in privacy, in the same payload as the answer.
+            result["left_this_machine"] = list(c.LEAKED)
             text = json.dumps(result, indent=1, default=str)
             return reply(mid, {"content": [{"type": "text", "text": text}],
                                "isError": False})
@@ -376,6 +388,8 @@ def handle(msg):
             return reply(mid, {"content": [{"type": "text",
                                             "text": f"{type(e).__name__}: {e}"}],
                                "isError": True})
+        finally:
+            del c.LEAKED[:]
 
     if mid is not None:
         reply(mid, error={"code": -32601, "message": f"unknown method {method}"})

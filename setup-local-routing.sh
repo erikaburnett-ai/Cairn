@@ -9,8 +9,11 @@
 # GraphHopper can route around a closure, so use it for --gh and --escapes.
 #
 # Afterwards:
-#   GraphHopper:  python3 cairn.py --gh http://localhost:8989 --offline ...
+#   GraphHopper:  python3 cairn.py --gh http://localhost:<port below> --offline ...
 #   OSRM:         python3 cairn.py --osrm http://localhost:5000 --offline ...
+#
+# With no region named it builds Scotland. The maps cover Great Britain and
+# Ireland only; a journey that leaves them needs a bigger map from Geofabrik.
 set -euo pipefail
 
 REGION="${1:-scotland}"            # scotland | england | wales | ireland | great-britain
@@ -29,11 +32,12 @@ esac
 PBF="$(basename "$URL")"
 
 # Each region gets its own port, config and graph folder, so two regions can
-# be built once and either served on demand. A shared graph folder makes
+# be built once and served together or apart. The admin port is the region's
+# port plus 1000, so those never meet either. A shared graph folder makes
 # GraphHopper refuse to start with an unhelpful message.
 case "$REGION" in
   scotland)      PORT=8989 ;;
-  great-britain) PORT=8989 ;;
+  great-britain) PORT=8990 ;;
   england)       PORT=8992 ;;
   wales)         PORT=8993 ;;
   ireland)       PORT=8991 ;;

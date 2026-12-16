@@ -25,21 +25,22 @@ Glasgow to Thurso, three-fifths of a tank:
   VERDICT: you reach your reserve 5 miles before the end.
   You need fuel by mile 272.
 
-  LIVE ON YOUR ROUTE  (6 on A8, A803, A9, B9154, M8, M80, M9)
+  LIVE ON YOUR ROUTE  (1 on A8, A803, A9, B9154, M8, M80, M9)
 --------------------------------------------------------------------
   [CLOSURE  ] A78 Dunlop Street to A8 Ratho Street
               on A8  |  Both Directions  |  since 3rd of August 2026, 5:51am
               The A78 Dunlop Street to A8 Ratho Street is currently closed in both...
 
-  REACHABLE STOPS, furthest first (89 within range)
+  REACHABLE STOPS, furthest first (89 in reach)
 --------------------------------------------------------------------
   [OPEN   ] mile   224  ETA 11:38  Brora Fuel Express Automat      £1.79/L E10    24 hours
   [OPEN   ] mile   223  ETA 11:38  Sutherland Arms Garage Ltd      £1.79/L E10    shuts 20:00
             toilets
   [OPEN   ] mile   208  ETA 11:18  Evelix Service Station          £1.80/L E10    shuts 20:00
+  ...
 
   PLAN: fill at Brora Fuel Express Automat, mile 224, around 11:38.
-        Ring ahead: +44345 602 9528
+        Ring ahead: +44 345 602 9528
         Cheaper: Mfg Morrisons Glasgow Auchinlea at mile 5, 8.8p/L less.
 ```
 
@@ -61,11 +62,8 @@ forecourts.public_phone_number          forecourts.amenities.customer_toilets
 
 8,138 forecourts when counted, Open Government Licence v3.0, free to anybody
 who asks for them. Most apps built on this dataset read the prices and leave the opening
-hours alone. Fuel Finder UK is the exception found so far: since 14 October
-2026 its route planner has estimated whether a station will be open when you
-arrive. So the hours are in use elsewhere. What has not turned up anywhere
-else is doing it offline, on hardware you own, alongside live closures from
-19 national sources.
+hours alone. Cairn reads the hours, offline, on hardware you own, alongside
+live closures from 19 national sources.
 
 Measured on one 110-mile stretch of the A9:
 
@@ -79,11 +77,11 @@ Measured on one 110-mile stretch of the A9:
 | | |
 |---|---|
 | Range | works out where the tank hits your reserve |
-| Stops | every forecourt reachable before that, open at your arrival time |
+| Stops | every forecourt the tank can reach, open at your arrival time, with a stop before your reserve picked first. One that shuts within 20 minutes of your arrival is not counted as open |
 | On the reserve | already below it, the plan is the nearest open stop the fuel left in the tank can reach |
 | Closures | live, from 19 national sources, matched to the roads you use |
 | Fuel data | five national registers: Britain, France, Spain, Portugal, Italy. 53,964 forecourts. OpenStreetMap fills any stretch of 12 miles or more that no register covers, such as Ireland |
-| Bank holidays | the statutory holiday timetable, per nation, where it differs |
+| Bank holidays | UK bank holidays per nation, and the national holidays of Ireland, France, Spain, Italy and Portugal. A forecourt with no holiday hours of its own is not trusted to keep its usual closing time that day |
 | Rerouting | locates a closure, blocks it, routes around it |
 | Diversion | the extra miles feed back into the fuel plan |
 | Offline | writes a page for your phone that needs no signal |
@@ -92,7 +90,9 @@ Measured on one 110-mile stretch of the A9:
 
 ## Install
 
-Python 3.9 or later, for `zoneinfo`. No dependencies.
+Python 3.9 or later, for `zoneinfo`, and `curl`, which macOS and most Linux
+systems already have. Cairn downloads through `curl` because some Python
+builds fail a TLS handshake that curl completes. No Python packages to install.
 
 ```bash
 git clone https://github.com/erikaburnett-ai/Cairn
@@ -118,8 +118,9 @@ python3 cairn.py --from "Dublin" --to "Letterkenny" \
     --tank 50 --mpg 48 --fuel 35
 
 # route around live closures, on your own engine
+# (Glasgow to Snowdonia needs the great-britain map, see Rerouting below)
 python3 cairn.py --from "G1 1AB" --to "LL55 4NY" --fuel 85 \
-    --gh http://localhost:8989
+    --gh http://localhost:8990
 
 # a page for your phone
 python3 cairn.py --from "G1 1AB" --to "KW14 8AA" --fuel 60 --out plan.html
@@ -144,6 +145,23 @@ python3 cairn.py --from "G1 1AB" --to "KW14 8AA" --fuel 60 --offline --privacy
 | `--verify` | second-source every stop against OpenStreetMap |
 | `--out` | write the offline page |
 | `--json` | machine-readable |
+
+## Before you go somewhere with no signal
+
+`--offline` uses only what is already on this machine, so the work is done
+at home, with a connection, before you leave.
+
+1. Run `./get-postcodes.sh` once, so UK postcodes resolve on disk.
+2. Run `./setup-local-routing.sh` for the region you are driving in, so
+   routes and escapes are worked out on this machine.
+3. Run the journey once with a signal, with the same `--from` and `--to`
+   and with `--escapes` if you want them. That keeps the route, any place
+   names, the fuel registers and the OpenStreetMap forecourts on disk.
+4. Write the phone page with `--out plan.html` and put it on your phone.
+
+After that, `--offline` plans the same journey with nothing sent anywhere,
+and says when a copy it used is old. Live closures cannot be cached: with
+no signal they are reported as not checked, never as clear.
 
 ## If the road ahead is shut
 
@@ -215,14 +233,19 @@ removes that ground from the graph:
 Needs a GraphHopper on your own machine. See `setup-local-routing.sh`.
 
 ```bash
-./setup-local-routing.sh great-britain    # port 8989
+./setup-local-routing.sh                  # Scotland, port 8989
+./setup-local-routing.sh great-britain    # port 8990
 ./setup-local-routing.sh ireland          # port 8991, Ireland and NI
+./setup-local-routing.sh england          # port 8992 (wales is 8993)
 IMPORT_ONLY=1 ./setup-local-routing.sh ireland   # build the graph, do not serve
 ENGINE=graphhopper ./setup-local-routing.sh ireland   # GraphHopper even where Docker is installed
 ```
 
 The script picks OSRM where Docker is installed and GraphHopper otherwise.
-Only GraphHopper can route around a closure.
+OSRM always serves on port 5000, so give it to Cairn as `--osrm
+http://localhost:5000`. Only GraphHopper can route around a closure. The maps
+cover Great Britain and Ireland; a journey that leaves them needs a bigger map
+from Geofabrik.
 
 Each region gets its own port, config and graph folder, so two can be built
 once and either served later. Great Britain is 2.2 GB of map and wants an 8 GB
@@ -312,9 +335,14 @@ So an agent can ask Cairn a question directly, without being handed a shell.
 | `road_closures` | live closures on named roads. Takes `near` so an Austrian A9 is not a Scottish one |
 | `forecourts_near` | stations at a point, with hours, prices and amenities |
 
+`forecourts_near` takes `offline`, to use only copies already on this
+machine. The tank is always given in litres; with `units` set to `us` Cairn
+converts it.
+
 JSON-RPC 2.0 over stdio, standard library, no Node and no SDK. Every answer
-carries `left_this_machine`, so an agent acting for somebody can report what
-the answer cost them in privacy.
+from every tool carries `left_this_machine`, listing what that one call sent
+off the machine, so an agent acting for somebody can report what the answer
+cost them in privacy.
 
 It also attaches as an upstream to an MCP gateway such as
 [ToolFunnel](https://github.com/Rendeverance/toolfunnel), if you run many
@@ -327,6 +355,11 @@ For a box at home. Polls on your own network, answers your phone over your own V
 ```bash
 python3 cairn-serve.py --bind 0.0.0.0 --gh http://localhost:8989
 ```
+
+It listens on port 8847 unless you give `--port`. When a closure source
+fails, `/live` keeps that source's last good answer, says how old it is,
+and never reports a road as clear on the strength of a source that did not
+answer.
 
 | Endpoint | |
 |---|---|
@@ -349,14 +382,21 @@ counted, 1,912 of 8,138 differed from the matching weekday, and at six on
 Christmas morning 1,168 gave a different answer once it was read.
 
 Three calendars, because the nations do not share one. Scotland keeps
-2 January and St Andrew's Day. Northern Ireland keeps St Patrick's Day and
-the Twelfth. The dates come from `gov.uk/bank-holidays.json`, free and
-without a key. With `--offline`, or when that download fails and nothing is
-cached, Cairn falls back to the fixed holidays it can work out itself
-(Christmas, Boxing Day, New Year, Easter and each nation's own days) and
-leaves out the May and August Mondays and any substitute days. Which
-calendar a forecourt keeps comes from the country the register gives for
-it, and from its coordinates where the register leaves that blank.
+2 January, the first Monday in August and St Andrew's Day. Northern Ireland
+keeps St Patrick's Day and the Twelfth. The dates come from
+`gov.uk/bank-holidays.json`, free and without a key. With `--offline`, or
+when that download fails and nothing is cached, Cairn works the dates out
+itself: the fixed days, Easter, the May and August Mondays, and the
+substitute day when a holiday falls at a weekend. It says when it has done
+that, because a one-off holiday, such as a coronation, cannot be worked out.
+Which calendar a forecourt keeps comes from the country the register gives
+for it, and from its coordinates where the register leaves that blank.
+Northern Ireland is told from Donegal by an outline of the border, not a
+box.
+
+Forecourts outside the UK get their own country's national holidays:
+Ireland, France, Spain, Italy and Portugal. Regional and local holidays are
+not included.
 
 The register writes `00:00` to `00:00` with no 24-hour flag for a day a
 forecourt does not open, most often Sunday or the bank holiday. Cairn reads
@@ -364,12 +404,13 @@ that as shut. A forecourt that writes it for all seven days reads as hours
 unknown, because a timetable like that says nothing about when it opens.
 
 ```
-  St Andrew's Day. Holiday opening hours are in use below.
-  REACHABLE STOPS, furthest first (14 within range)
+  St Andrew's Day. Holiday hours are used where a forecourt
+  publishes them; where it does not, it reads as unknown.
+  REACHABLE STOPS, furthest first (14 in reach)
 --------------------------------------------------------------------
-  [OPEN  ] mile   57  ETA 08:14  Brora Fuel Express Automat  1.79/L  24 hours
+  [OPEN   ] mile    57  ETA 08:14  Brora Fuel Express Automat      £1.79/L E10    24 hours
             St Andrew's Day hours
-  [SHUT  ] mile   35  ETA 07:45  Morangie Filling Station    1.80/L  shut at 07:45
+  [SHUT   ] mile    35  ETA 07:45  Morangie Filling Station        £1.80/L E10    shut at 07:45
             St Andrew's Day hours
 ```
 
@@ -385,7 +426,7 @@ That second one reads OPEN on its weekday row.
 | Northern Ireland | TrafficwatchNI | scraped |
 | Ireland | Transport Infrastructure Ireland | GraphQL behind their map |
 | Germany | autobahn.de | per road, no key |
-| France | Bison Fute | one file per event, no key |
+| France | Bison Futé | one file per event, no key. The 80 most recently changed are read, to keep a run quick |
 | Belgium | Flemish traffic centre, textual page | Flanders only, no key |
 | Austria | ASFINAG public RSS | no key |
 | Luxembourg | CITA | DATEX II v3.6, CC0 |
@@ -396,11 +437,15 @@ That second one reads OPEN on its weekday row.
 | Netherlands | NDW | DATEX II, no key |
 | Norway | the service behind vegvesen.no's own map | no key, undocumented |
 | Denmark | Vejdirektoratet map layers | open bucket, no key |
-| Sweden | the Skane roadworks Denmark relays | roadworks only, southern tip only |
+| Sweden | the Skåne roadworks Denmark relays | roadworks only, southern tip only |
 | Finland | Digitraffic | DATEX II, no key |
 
-About 10,000 live incidents across 14 EU member states, 52% of them, holding 74% of the EU's people, plus the four UK nations and Norway. 4.2% carry a type this tool cannot rank, and
-nearly all of those are the Dutch feed's literal `other`.
+About 10,000 live incidents across 14 of the 27 EU member states, whose
+people make up about 74% of the EU's, plus the four UK nations and Norway.
+Cover inside some of the 14 is partial: Flanders only in Belgium, the
+southern tip in Sweden and Autostrade's motorways in Italy. 4.2% carry a
+type this tool cannot rank, and nearly all of those are the Dutch feed's
+literal `other`.
 
 ### "Registration required" usually is not
 
@@ -427,8 +472,8 @@ through its public channels
 or it is not covered. Every provider in the table above needs no account. That is a hard
 requirement here.
 
-Routing: OSRM or GraphHopper. Geocoding: Nominatim, postcodes.io, or OS
-Code-Point Open.
+Routing: OSRM or GraphHopper. Geocoding: Nominatim, postcodes.io, or the
+postcode file from `get-postcodes.sh`.
 
 ### The fuel registers
 
@@ -472,7 +517,10 @@ kept once they are.
 
 France and Spain publish no public holiday row. Britain and Portugal do, and
 this tool reads both, which for Portugal means working out Easter, since
-three of its thirteen national days move with it. Municipal holidays are not
+three of its thirteen national days move with it. On a national holiday in
+France, Spain, Italy or Ireland a forecourt's usual closing time is not
+trusted, because nobody published whether it keeps it; a 24-hour forecourt
+stays open. Municipal holidays are not
 in the data: Lisbon shuts for St Anthony on 13 June and Porto for St John on
 the 24th, and no register has a field for that. On 1 November in Spain you
 are on your own.
@@ -534,7 +582,7 @@ machine that wrote it.
   runs to the Canaries, which are an hour behind Madrid.
 - Everything else falls to a table of boxes. Portugal and Spain are an hour
   apart across a 754 mile land border, so Portugal gets a rough outline
-  instead: a box round it swallows Badajoz, Merida, Caceres, Huelva, Zamora
+  instead: a box round it swallows Badajoz, Mérida, Cáceres, Huelva, Zamora
   and Vigo. It misses only towns within about two miles of the line, where
   the border is the middle of a river.
 - Boxes that cross a border carry holes for the other side where the clocks
@@ -561,19 +609,20 @@ data comes through a mirror and the closures come from the motorway operator.
 
 | | |
 |---|---|
-| Scraping | 8 of 19 providers read a web page or an undocumented API and will break on redesign |
+| Scraping | 11 of 19 providers read a web page or an undocumented API and will break on redesign |
 | Coverage | 14 EU member states of 27, plus the UK and Norway. Most of the rest put their feed behind an account |
-| Sweden | only the Skane roadworks Denmark relays. Trafikverket's own feed needs an account, and that door is shut for good |
+| Sweden | only the Skåne roadworks Denmark relays. Trafikverket's own feed needs an account, and that door is shut for good |
 | Borders | road numbers repeat across countries, and bounding boxes overlap at the border |
-| Data errors | Forecourt Trader found every supermarket site in Fuel Finder mislabelled |
+| Data errors | a register says what each forecourt told the government. Nobody checks it, so ring ahead when it matters |
 | Snapshots | the offline page states when it was made |
 | Consumption | one flat mpg figure, no hills, load, weather or speed |
-| Border clocks | Vila Real de Santo Antonio and Tui read as the wrong side, each about two miles from the line |
+| Border clocks | Vila Real de Santo António and Tui read as the wrong side, each about two miles from the line |
 | Hours outside GB, France, Spain and Portugal | none. Italy's register has no hours field, and everywhere else, Ireland included, falls to OpenStreetMap, where most stations have no hours |
 | Italy | Autostrade's network only, so no ANAS state roads and no other concessionaire. Fuel prices come through a volunteer's mirror |
 | Zone labels | Munich prints as Vienna time and Nice as Rome time. Same clock to the minute, wrong city on the label |
-| Holidays outside GB and Portugal | France, Spain and Italy publish no holiday timetable |
-| Offline holidays | without the GOV.UK list, the May and August bank holidays and substitute days are missed |
+| Holidays outside GB and Portugal | France, Spain and Italy publish no holiday timetable, so on their national holidays a forecourt's closing time reads as unknown. Regional holidays, such as Alsace-Moselle's or a Spanish region's, are not included |
+| Offline holidays | without the GOV.UK list, one-off UK holidays are missed. The regular ones and substitute days are worked out |
+| Northern Ireland border | told by an outline accurate to a mile or two; a forecourt right on the border may get the other side's holidays |
 | Overpass | two mirrors left, both rate-limited. An empty answer from one is treated as a failure, not an answer |
 
 ## Tests
@@ -584,11 +633,11 @@ python3 test_cairn.py --live   # also hits every live feed
 ```
 
 The live tests break when a source changes its format, which is what they
-are for. Most of the others are named for a bug they stop coming back, such
-as a coned-off lane reported as a shut road.
+are for. Most of the others are named for the mistake they guard against,
+such as a coned-off lane reported as a shut road.
 
-GitHub runs the offline tests on every push, on Python 3.9 and 3.12, and the
-live ones every Monday morning.
+GitHub runs the offline tests on every push, on Python 3.9, 3.12 and 3.13,
+and the live ones every Monday morning.
 
 ## Provider health
 
@@ -610,7 +659,7 @@ Adding a country is the most useful thing anyone can do. `CONTRIBUTING.md` has
 the four checks to run on a feed before writing a parser, and the severity
 mistake that five countries have already caused.
 
-Standard library only, in all three Python files. Read `CLA.md` and add your
+Standard library only, in all four Python files. Read `CLA.md` and add your
 line to `CONTRIBUTORS.md` before your first pull request.
 
 ## Credits
@@ -631,5 +680,5 @@ GNU Affero General Public License v3.0. See `LICENSE`.
 Use it, change it, sell it. Distribute a modified version or run one as a
 network service and you must offer your users the source under the same terms.
 
-Data keeps its own terms. UK Fuel Finder and OS Code-Point Open are OGL v3.0,
+Data keeps its own terms. UK Fuel Finder and the postcode file are OGL v3.0,
 OpenStreetMap is ODbL, each traffic authority sets its own. Credit them.

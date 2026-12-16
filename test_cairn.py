@@ -17,6 +17,19 @@ import cairn as fr
 LIVE = "--live" in sys.argv
 if LIVE:
     sys.argv.remove("--live")
+else:
+    # The offline tests must not touch the network. A test that reached a
+    # real feed by accident passed or failed on the weather, and took
+    # seconds. Every fetch goes through curl, so curl is refused here; a
+    # test that means to fake a fetch patches subprocess.run itself.
+    import subprocess as _sp
+    _real_run = _sp.run
+
+    def _no_network(cmd, *a, **k):
+        if cmd and cmd[0] == "curl":
+            raise OSError("no network in the offline tests")
+        return _real_run(cmd, *a, **k)
+    _sp.run = _no_network
 
 
 # ----------------------------------------------------------------- severity
@@ -335,7 +348,8 @@ class OsmHours(unittest.TestCase):
 
     def test_day_range(self):
         self.assertIs(fr.parse_hours("Mo-Fr 08:00-18:00", datetime(2026, 10, 16, 12, 0)), True)
-        self.assertIs(fr.parse_hours("Mo-Fr 08:00-18:00", datetime(2026, 10, 17, 12, 0)), None)
+        # A day the string does not name is shut, as the OSM specification says.
+        self.assertIs(fr.parse_hours("Mo-Fr 08:00-18:00", datetime(2026, 10, 17, 12, 0)), False)
 
     def test_several_rules(self):
         spec = "Mo-Fr 06:00-22:00; Sa-Su 08:00-20:00"
@@ -1436,8 +1450,8 @@ class OsmOvernightAndWindows(unittest.TestCase):
         self.assertIs(fr.parse_hours("Mo-Su 06:00-22:00; Su off", datetime(2026, 12, 20, 12, 0)), False)
 
     def test_what_it_cannot_read_stays_unknown(self):
-        for spec in ("PH off", "Mo-Fr 08:00-18:00; PH off", "sunrise-sunset"):
-            self.assertIsNone(fr.parse_hours(spec, datetime(2026, 12, 25, 12, 0)), spec)
+        for spec in ("PH off", "sunrise-sunset", "Mo-Fr 08:00-18:00; SH off"):
+            self.assertIsNone(fr.parse_hours(spec, datetime(2026, 12, 22, 12, 0)), spec)
 
 
 class OvernightClosingTime(unittest.TestCase):
@@ -1727,7 +1741,7 @@ class ReachCountsTheSideRoad(unittest.TestCase):
         near = {"name": "Near", "lat": at(48)[0], "lon": -3.0, "hours": "24/7", "off_route": 0.3}
         far = {"name": "Far", "lat": at(48)[0], "lon": -3.0, "hours": "24/7", "off_route": 4.0}
         got = fr.score_stations([near, far], coords, 50.0, datetime(2026, 12, 15, 9, 0),
-                                1.5, cum[-1], ZoneInfo("Europe/London"))
+                                1.5, cum[-1], ZoneInfo("Europe/London"), offline=True)
         self.assertEqual([s["name"] for s in got], ["Near"])
 
 
@@ -1768,6 +1782,7 @@ class PlanFixtures:
             "statutory_near_route": statutory,
             "fuel_near_route": lambda c, radius_m=3000, offline=False:
                 self.calls["osm"].append(c) or [],
+            "bank_holidays": lambda **k: {},
         }
         fr.LEAKED.clear()
         with ExitStack() as stack:
@@ -1974,7 +1989,9 @@ class GapsBetweenRegisters(PlanFixtures, unittest.TestCase):
         runs = fr.uncovered_stretches(ni, coords)
         self.assertEqual(len(runs), 1)
         self.assertLess(fr.haversine_miles(runs[0][-1], coords[-1]), 1)
-        self.assertGreater(fr.haversine_miles(runs[0][0], coords[0]), 8)
+        # The search reaches back to the last register forecourt, so the
+        # first dozen miles past the border are searched too.
+        self.assertLess(fr.haversine_miles(runs[0][0], coords[0]), 1)
 
     def test_full_cover_asks_nothing(self):
         coords = _line(55.0, -3.0, 55.2, -3.0, 50)
@@ -2058,11 +2075,13 @@ class HolidaysOncePerPlan(unittest.TestCase):
             fr.bank_holidays = real
         self.assertEqual(calls, [{"offline": True}])
 
-    def test_a_spanish_forecourt_keeps_its_own_hours_on_christmas_day(self):
+    def test_a_spanish_forecourt_is_not_given_a_british_holiday(self):
+        # 28 December 2026 is a bank holiday in Britain and an ordinary
+        # Monday in Spain.
         week = {d: fr._hours(windows=[[420, 1320]]) for d in fr.FF_DAYS}
         st = {"name": "Madrid", "lat": 40.4, "lon": -3.7, "ff_hours": week, "source": "spain"}
-        hols = {"england-and-wales": {"2026-12-25": "Christmas Day"}}
-        is_open, shuts, bh = fr.station_status(st, datetime(2026, 12, 25, 12, 0), hols)
+        hols = {"england-and-wales": {"2026-12-28": "Boxing Day (substitute day)"}}
+        is_open, shuts, bh, _ = fr.station_status(st, datetime(2026, 12, 28, 12, 0), hols)
         self.assertIsNone(bh)
         self.assertIs(is_open, True)
 
@@ -2159,18 +2178,22 @@ class FrenchClosures(unittest.TestCase):
     def test_closed_for_good_is_left_out(self):
         self.assertNotIn("Gone", self.by)
 
+    def at(self, name, when=datetime(2026, 12, 15, 12, 0)):
+        return fr.station_at(self.by[name], when)
+
     def test_closed_for_works_is_shut(self):
-        self.assertTrue(self.by["Works"]["temp_closed"])
-        self.assertFalse(self.by["Reopened"]["temp_closed"])
-        self.assertIs(fr.ff_open_at(self.by["Works"], datetime(2026, 12, 15, 12, 0), {}), False)
+        self.assertTrue(self.at("Works")["temp_closed"])
+        self.assertFalse(self.at("Reopened")["temp_closed"])
+        self.assertIs(fr.ff_open_at(self.at("Works"), datetime(2026, 12, 15, 12, 0), {}), False)
 
     def test_a_sold_out_fuel_loses_its_price(self):
-        self.assertNotIn("E10", self.by["Open"]["prices"])
-        self.assertIn("B7S", self.by["Open"]["prices"])
-        self.assertFalse(self.by["Open"]["temp_closed"])
+        self.assertNotIn("E10", self.at("Open")["prices"])
+        self.assertIn("B7S", self.at("Open")["prices"])
+        self.assertEqual(self.at("Open")["sold_out"], ["E10"])
+        self.assertFalse(self.at("Open")["temp_closed"])
 
     def test_every_fuel_sold_out_is_shut(self):
-        self.assertTrue(self.by["Dry"]["temp_closed"])
+        self.assertTrue(self.at("Dry")["temp_closed"])
 
 
 class ZonesAtTheBorders(unittest.TestCase):
@@ -2335,7 +2358,8 @@ class ForecourtsOutsideTheRegister(TempCache, unittest.TestCase):
             "cairn_mcp", Path(fr.__file__).parent / "cairn-mcp.py")
         self.mcp = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mcp)
-        self.real = (fr.FUEL_REGISTERS, fr.fuel_near_route)
+        self.real = (fr.FUEL_REGISTERS, fr.fuel_near_route, fr.bank_holidays)
+        fr.bank_holidays = lambda **k: {}
         derry = {"name": "Derry", "lat": 55.0, "lon": -7.32, "source": "fuelfinder",
                  "ff_hours": {d: fr._hours(all_day=True) for d in fr.FF_DAYS}}
         fr.FUEL_REGISTERS = [{"name": "UK Fuel Finder", "key": "fuelfinder",
@@ -2345,7 +2369,7 @@ class ForecourtsOutsideTheRegister(TempCache, unittest.TestCase):
             {"name": "Creeslough", "lat": 55.12, "lon": -7.91, "hours": None}]
 
     def tearDown(self):
-        fr.FUEL_REGISTERS, fr.fuel_near_route = self.real
+        fr.FUEL_REGISTERS, fr.fuel_near_route, fr.bank_holidays = self.real
         super().tearDown()
 
     def test_openstreetmap_is_asked_where_the_register_is_far_away(self):
@@ -2384,10 +2408,11 @@ class AlreadyOnTheReserve(PlanFixtures, unittest.TestCase):
         self.assertNotIn("Fuel before you leave", page)
         self.assertTrue(fr.plan_json(plan)["on_reserve"])
 
-    def test_above_the_reserve_nothing_changes(self):
+    def test_above_the_reserve_the_reserve_still_counts_for_reach(self):
         plan = self.run_plan(gh="http://localhost:8989")
         self.assertFalse(plan["on_reserve"])
-        self.assertEqual(plan["reach_miles"], plan["range_miles"])
+        self.assertGreater(plan["reach_miles"], plan["range_miles"])
+        self.assertFalse(plan["pick_in_reserve"])
 
 
 class NothingNearTheRoad(PlanFixtures, unittest.TestCase):
@@ -2404,6 +2429,406 @@ class NothingNearTheRoad(PlanFixtures, unittest.TestCase):
         self.assertIsNone(plan["pick"])
         self.assertTrue(self.calls["osm"], "OpenStreetMap was asked about the bare road")
 
+
+
+# ----------------------------------------------------------------- second review
+#
+# Each test below is named for what a driver would have been told wrongly.
+# The fixture tank is 10 litres at 42 mpg, half full with a 10% reserve:
+# about 37 miles before the reserve and 46 before the tank is dry, on a
+# 69-mile road running north from 55.0N at 3.0W.
+
+def _mile(m, lon=-3.0):
+    return 55.0 + m / 69.0, lon
+
+
+def _mcp():
+    """cairn-mcp.py loaded as a module, so a tool call can be made in-process."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "cairn_mcp", str(Path(fr.__file__).parent / "cairn-mcp.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.ARGS = type("Args", (), {"gh": None, "osrm": None})()
+    return mod
+
+
+def _serve():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "cairn_serve", str(Path(fr.__file__).parent / "cairn-serve.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _call(mod, name, args):
+    """One tools/call through the MCP server's own dispatcher; returns the
+    tool's answer as a dict, or its error text."""
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        mod.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": name, "arguments": args}})
+    res = json.loads(buf.getvalue())["result"]
+    text = res["content"][0]["text"]
+    return text if res["isError"] else json.loads(text)
+
+
+class TheReserveIsStillFuel(PlanFixtures, unittest.TestCase):
+    """The reserve is fuel the driver would rather not use, not fuel that
+    does not exist. A forecourt past the reserve point and short of empty
+    was left out, so a driver with one forecourt in that stretch was told
+    there was nothing."""
+
+    STATIONS = [{"name": "Past the reserve", "lat": _mile(42)[0], "lon": -3.0,
+                 "hours": "24/7"}]
+
+    def test_a_stop_on_the_reserve_is_offered_and_says_so(self):
+        plan = self.run_plan()
+        self.assertIsNotNone(plan["pick"])
+        self.assertEqual(plan["pick"]["name"], "Past the reserve")
+        self.assertTrue(plan["pick_in_reserve"])
+        self.assertTrue(fr.plan_json(plan)["pick_on_reserve"])
+
+
+class AStopBeforeTheReserveComesFirst(PlanFixtures, unittest.TestCase):
+    STATIONS = [{"name": "Before", "lat": _mile(20)[0], "lon": -3.0, "hours": "24/7"},
+                {"name": "After", "lat": _mile(42)[0], "lon": -3.0, "hours": "24/7"}]
+
+    def test_the_reserve_is_only_used_when_nothing_before_it_is_open(self):
+        plan = self.run_plan()
+        self.assertEqual(plan["pick"]["name"], "Before")
+        self.assertFalse(plan["pick_in_reserve"])
+        self.assertEqual({s["name"] for s in plan["scored"]}, {"Before", "After"})
+
+
+class TheFirstMileCounts(PlanFixtures, unittest.TestCase):
+    """A forecourt within a mile of the start was dropped, and on a low tank
+    it can be the only one."""
+
+    STATIONS = [{"name": "At the start", "lat": _mile(0.4)[0], "lon": -3.0, "hours": "24/7"}]
+
+    def test_a_forecourt_at_the_start_is_kept(self):
+        plan = self.run_plan()
+        self.assertEqual([s["name"] for s in plan["scored"]], ["At the start"])
+
+
+class ShutsAsYouArrive(PlanFixtures, unittest.TestCase):
+    """A forecourt that shuts minutes after the predicted arrival was
+    counted as open. An arrival time is a guess, and a pump that locks as
+    you pull in is no stop."""
+
+    # About 21 minutes from a 09:00 start; shuts at 09:30.
+    STATIONS = [{"name": "Shuts soon", "lat": _mile(20)[0], "lon": -3.0,
+                 "hours": "Mo-Su 06:00-09:30"}]
+
+    def test_a_stop_closing_within_the_margin_is_not_open(self):
+        plan = self.run_plan()
+        s = plan["scored"][0]
+        self.assertIsNot(s["open"], True)
+        self.assertTrue(s["tight"])
+        self.assertTrue(fr.plan_json(plan)["stops"][0]["closes_too_soon"])
+
+
+class SideRoadsTakeTime(PlanFixtures, unittest.TestCase):
+    """The miles down a side road were counted for range but not for the
+    arrival time, so a forecourt four miles off the road was judged open as
+    if it stood on the verge."""
+
+    STATIONS = [{"name": "On the road", "lat": _mile(20)[0], "lon": -3.0, "hours": "24/7"},
+                {"name": "Up a side road", "lat": _mile(20)[0], "lon": -3.1, "hours": "24/7"}]
+
+    def test_the_side_road_is_driven_too(self):
+        plan = self.run_plan()
+        by = {s["name"]: s for s in plan["scored"]}
+        late = (by["Up a side road"]["eta"] - by["On the road"]["eta"]).total_seconds() / 60
+        self.assertGreater(late, 5)
+
+
+class OfflineBankHolidaysAreComplete(unittest.TestCase):
+    """Without GOV.UK's list, the May and August Mondays and the substitute
+    days were missing, so a forecourt shut on the Spring bank holiday read
+    as open on its weekday hours."""
+
+    def test_the_regular_holidays_are_worked_out(self):
+        h = fr.uk_fixed_holidays(date(2027, 1, 10))
+        ew, sc, ni = h["england-and-wales"], h["scotland"], h["northern-ireland"]
+        for day in ("2027-05-03", "2027-05-31", "2027-08-30", "2027-12-27", "2027-12-28"):
+            self.assertIn(day, ew)
+        self.assertIn("2027-08-02", sc)          # first Monday of August in Scotland
+        self.assertNotIn("2027-08-30", sc)
+        self.assertIn("2027-01-04", sc)          # 2 January on a Saturday
+        self.assertIn("2027-03-17", ni)
+
+    def test_working_them_out_is_said(self):
+        with TempCacheFor(self):
+            got = fr.bank_holidays(offline=True)
+        self.assertTrue(got.get("_worked_out"))
+
+
+class TempCacheFor:
+    """TempCache as a context manager, for a test class that has its own setUp."""
+
+    def __init__(self, test):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def __enter__(self):
+        self._real = fr.CACHE
+        fr.CACHE = Path(self._tmp.name)
+
+    def __exit__(self, *exc):
+        fr.CACHE = self._real
+        self._tmp.cleanup()
+
+
+class HolidaysBeyondTheBritishRegister(unittest.TestCase):
+    """Only forecourts from the British register got a holiday. One from
+    OpenStreetMap in Scotland, or anywhere in Ireland or France, was judged
+    on its ordinary hours on Christmas Day."""
+
+    UK = {"scotland": {"2026-12-25": "Christmas Day"}}
+
+    def test_an_osm_forecourt_in_scotland_keeps_christmas(self):
+        st = {"name": "Thurso", "lat": 58.59, "lon": -3.52, "hours": "Mo-Su 07:00-21:00"}
+        self.assertEqual(fr.holiday_on(st, date(2026, 12, 25), self.UK), "Christmas Day")
+
+    def test_ireland_and_france_have_their_own(self):
+        donegal = {"name": "Creeslough", "lat": 55.12, "lon": -7.92, "hours": "24/7"}
+        self.assertTrue(fr.holiday_on(donegal, date(2027, 2, 1), {}))       # St Brigid's Day
+        lyon = {"name": "Lyon", "lat": 45.76, "lon": 4.84, "source": "france"}
+        self.assertTrue(fr.holiday_on(lyon, date(2027, 7, 14), {}))
+
+    def test_a_holiday_with_no_holiday_hours_is_unknown(self):
+        st = {"name": "Madrid", "lat": 40.4, "lon": -3.7, "source": "spain",
+              "ff_hours": fr.parse_spanish_hours("L-D: 07:00-22:00")}
+        got = fr.station_status(st, datetime(2026, 12, 25, 10, 0), {})
+        self.assertIsNone(got[0])
+        self.assertEqual(got[2], "Navidad")
+
+
+class DonegalIsNotNorthernIreland(unittest.TestCase):
+    """A box round Northern Ireland took in Creeslough and most of Donegal,
+    which then kept the Twelfth and not St Brigid's Day."""
+
+    def test_the_border(self):
+        self.assertNotEqual(fr.uk_division(55.12, -7.92), "northern-ireland")   # Creeslough
+        self.assertNotEqual(fr.uk_division(54.95, -7.73), "northern-ireland")   # Letterkenny
+        self.assertEqual(fr.uk_division(54.99, -7.32), "northern-ireland")      # Derry
+        self.assertEqual(fr.uk_division(54.34, -7.64), "northern-ireland")      # Enniskillen
+
+
+class OsmPublicHolidayRules(unittest.TestCase):
+    """OpenStreetMap writes holiday hours as PH. They were not read at all."""
+
+    def test_ph_hours_apply_on_a_holiday(self):
+        spec = "Mo-Su 07:00-22:00; PH 10:00-16:00"
+        at = datetime(2026, 12, 25, 17, 0)
+        self.assertIs(fr.parse_hours(spec, at, holiday=False), True)
+        self.assertIs(fr.parse_hours(spec, at, holiday=True), False)
+
+
+class SpanishMidnightToMidnight(unittest.TestCase):
+    """Spain writes 00:00-00:00 for a day it has nothing to say about, and
+    that read as open round the clock."""
+
+    def test_it_reads_as_unknown(self):
+        st = {"source": "spain", "ff_hours": fr.parse_spanish_hours("L-D: 00:00-00:00")}
+        self.assertIsNone(fr.ff_open_at(st, datetime(2026, 10, 19, 3, 0)))
+
+
+class EnglishRoadsStayInEngland(unittest.TestCase):
+    """The English A26 feed matched the French A26 on a Calais to Lyon run,
+    because the London box reaches across the Channel."""
+
+    def test_a_french_a26_is_not_english(self):
+        pr = next(p for p in fr.PROVIDERS if p["name"] == "National Highways")
+        pts = {"A26": [(50.70, 2.20), (50.40, 2.80), (49.90, 3.30)]}
+        self.assertFalse(fr._road_runs_through({"A26"}, pts, pr["box"], pr.get("not_box"),
+                                               zone=pr.get("zone")))
+
+
+class EscapesCountTheFuel(PlanFixtures, unittest.TestCase):
+    """A way round a closure was offered without checking the tank could
+    cover the extra miles."""
+
+    STATIONS = [{"name": "Before", "lat": _mile(20)[0], "lon": -3.0, "hours": "24/7"}]
+
+    def test_an_escape_past_the_reserve_is_marked(self):
+        from unittest import mock
+        far = [{"mile": 30, "road": "A1", "lat": 55.4, "lon": -3.0, "come_off_mile": 28,
+                "rejoin_mile": 33, "extra_miles": 9, "via": ["B1"], "trapped": False}]
+        with mock.patch.object(fr, "escape_routes", lambda *a, **k: [dict(e) for e in far]):
+            plan = self.run_plan(gh="http://localhost:8989", escapes=1)
+        self.assertTrue(plan["escapes"][0]["past_reserve"])
+
+    def test_escapes_without_a_routing_engine_say_so(self):
+        plan = self.run_plan(escapes=3)
+        self.assertTrue(any("--gh" in n for n in plan["notes"]))
+
+
+class OfflineKnowsWhatItHasSeen(TempCache, unittest.TestCase):
+    """--offline refused a place name it had already looked up, and a
+    postcode looked up online was never kept, so a trial run at home did
+    not prepare the drive."""
+
+    def test_a_place_name_looked_up_before_answers_offline(self):
+        (fr.CACHE / "geo_inverness.json").write_text(
+            json.dumps({"name": "Inverness", "lat": 57.48, "lon": -4.22}))
+        got = fr.resolve("Inverness", offline=True)
+        self.assertEqual(got["how"], "cached")
+
+    def test_a_postcode_from_postcodes_io_is_kept(self):
+        from unittest import mock
+        real = fr._PC_CACHE
+        fr._PC_CACHE = {}
+        try:
+            answer = {"status": 200, "result": {"latitude": 57.5, "longitude": -4.2}}
+            with mock.patch.object(fr, "get", lambda *a, **k: answer):
+                fr.resolve("IV1 1AA")
+            got = fr.resolve("IV1 1AA", offline=True)
+        finally:
+            fr._PC_CACHE = real
+        self.assertEqual((got["lat"], got["lon"]), (57.5, -4.2))
+
+    def test_an_old_register_copy_is_used_offline(self):
+        import os
+        reg = next(r for r in fr.FUEL_REGISTERS if r["key"] == "france")
+        f = fr.CACHE / fr.REGISTER_FILES["france"]
+        f.write_text(json.dumps([{"name": "Old copy", "lat": 48.0, "lon": 2.0}]))
+        old = time.time() - 10 * 86400
+        os.utime(f, (old, old))
+        rows, note = fr.load_register(reg, offline=True)
+        self.assertEqual(rows[0]["name"], "Old copy")
+        self.assertTrue(note)
+
+
+class ThePhonePageTellsTheTruth(PlanFixtures, unittest.TestCase):
+    """When no stop was needed the page said the fuel lookup had failed,
+    and the plan's own notes never reached the page at all."""
+
+    def test_no_stop_needed_is_not_a_failure(self):
+        plan = self.run_plan(fuel=100, tank=60)
+        self.assertTrue(plan["makes_it"])
+        page = fr.render_plan(plan)
+        self.assertIn("No fuel stop needed", page)
+        self.assertNotIn("failed", page.lower())
+        self.assertEqual(fr.plan_json(plan)["fuel_lookup"], "not needed")
+
+    def test_the_notes_reach_the_page(self):
+        plan = self.run_plan()
+        plan["notes"].append("A note the driver needs")
+        self.assertIn("A note the driver needs", fr.render_plan(plan))
+
+
+class FrenchEmptyIndexIsNotClear(unittest.TestCase):
+    """An index page with no event files on it returned no closures, so a
+    redesigned Bison Fute site read as every French road open."""
+
+    def test_an_empty_index_is_an_error(self):
+        from unittest import mock
+        with mock.patch.object(fr, "get_text", lambda *a, **k: "<html><body></body></html>"):
+            with self.assertRaises(RuntimeError):
+                fr.p_bison_fute()
+
+
+class McpPrivacyOnEveryTool(unittest.TestCase):
+    """Only plan_journey said what left the machine, and the record was
+    never emptied, so a long-running server reported every earlier
+    caller's destination as well."""
+
+    def test_every_tool_reports_only_its_own_call(self):
+        from unittest import mock
+        mod = _mcp()
+        fr.LEAKED[:] = ["Nominatim     <- \"somebody else's destination\""]
+        with mock.patch.object(fr, "PROVIDERS", []):
+            out = _call(mod, "road_closures", {"roads": ["A9"], "near": "57.0,-4.0"})
+        self.assertEqual(out["left_this_machine"], [])
+        self.assertEqual(fr.LEAKED, [])
+
+    def test_forecourts_near_can_stay_offline(self):
+        from unittest import mock
+        mod = _mcp()
+        seen = {}
+        def osm(coords, radius_m=3000, offline=False):
+            seen["offline"] = offline
+            return []
+        with mock.patch.object(fr, "FUEL_REGISTERS", []), \
+                mock.patch.object(fr, "fuel_near_route", osm):
+            out = _call(mod, "forecourts_near", {"at": "55.12,-7.92", "offline": True})
+        self.assertIs(seen["offline"], True)
+        self.assertEqual(out["left_this_machine"], [])
+
+    def test_the_tank_is_described_as_it_is_read(self):
+        mod = _mcp()
+        desc = mod.JOURNEY["properties"]["tank_litres"]["description"]
+        self.assertNotIn("US gallons when", desc)
+        self.assertIn("litres", desc)
+
+
+class LiveNeverSaysClearOnASilentFeed(unittest.TestCase):
+    """When one closure source failed, /live dropped its closures and said
+    "clear" on roads it covers, on the strength of a feed that did not
+    answer."""
+
+    def test_a_failed_source_keeps_its_last_answer_and_is_named(self):
+        from unittest import mock
+        srv = _serve()
+        shut = {**fr._norm("Traffic Scotland", "A9 shut at Dalwhinnie", "closure",
+                           lat=56.9, lon=-4.2), "rank": 0, "roads": {"A9"}}
+        answers = iter([([shut], []), (None, ["Traffic Scotland FAILED: timeout"])])
+        prov = [{"name": "Traffic Scotland", "box": (54.6, 60.9, -8.7, -0.7)}]
+        with mock.patch.object(fr, "PROVIDERS", prov), \
+                mock.patch.object(fr, "run_provider", lambda pr: next(answers)):
+            srv.poll_closures()
+            srv.poll_closures()
+            text = srv.H.live(None, {"roads": "A9", "near": "56.9,-4.2"})
+        self.assertNotIn("clear", text)
+        self.assertIn("A9", text)
+        self.assertIn("down", text)
+
+    def test_nothing_known_is_not_clear(self):
+        from unittest import mock
+        srv = _serve()
+        prov = [{"name": "Traffic Scotland", "box": (54.6, 60.9, -8.7, -0.7)}]
+        with mock.patch.object(fr, "PROVIDERS", prov), \
+                mock.patch.object(fr, "run_provider", lambda pr: (None, ["FAILED"])):
+            srv.poll_closures()
+            text = srv.H.live(None, {"roads": "A9", "near": "56.9,-4.2"})
+        self.assertNotIn("clear", text)
+
+    def test_a_server_error_does_not_echo_its_detail(self):
+        srv = _serve()
+        h = srv.H.__new__(srv.H)
+        h.path = "/"
+        sent = []
+        h.send = lambda code, body, *a: sent.append((code, body))
+        def boom():
+            raise ValueError("C:/private/path/token=abc")
+        h.status_page = boom
+        import io, contextlib
+        with contextlib.redirect_stderr(io.StringIO()):
+            h.do_GET()
+        self.assertEqual(sent[0][0], 500)
+        self.assertNotIn("token", sent[0][1])
+
+
+class EveryRoutingRegionHasItsOwnPort(unittest.TestCase):
+    """Scotland and Great Britain shared a port, so the second one built
+    could not be served beside the first, though the script said each
+    region had its own."""
+
+    def test_ports_are_unique_and_match_the_readme(self):
+        import re
+        here = Path(fr.__file__).parent
+        script = (here / "setup-local-routing.sh").read_text()
+        block = script.split('case "$REGION" in')[2].split("esac")[0]
+        ports = dict(re.findall(r"([a-z-]+)\)\s+PORT=(\d+)", block))
+        self.assertEqual(len(set(ports.values())), len(ports), ports)
+        readme = (here / "README.md").read_text()
+        for region, port in re.findall(r"setup-local-routing\.sh ([a-z-]+)\s+# port (\d+)", readme):
+            self.assertEqual(ports[region], port, region)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
